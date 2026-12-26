@@ -40,9 +40,7 @@ import type { OAuthQuotaService, QuotaHistoryRange } from '../kernel/oauth-quota
 import type { ModelModality } from '@rokbot/protocol';
 import { classifyModelModality } from '../kernel/model-catalog.js';
 import {
-  createGoogleDecisionProvider,
-  createOpenAiModerationProvider,
-  createRerankDecisionProvider,
+  createDedicatedDecisionProvider,
   detectDecisionProviderKind,
 } from '../kernel/providers/index.js';
 import type { ModelRouter } from '../kernel/router.js';
@@ -2887,44 +2885,20 @@ export async function handleAdminApi(
         model,
       );
       if (decisionKind !== 'chat-classifier' || classifyModelModality(model) === 'decision') {
-        if (decisionKind === 'google-decision' || decisionKind === 'openai-moderation' || decisionKind === 'rerank') {
+        if (decisionKind !== 'chat-classifier') {
           const epOverride = mergedExtraEndpoints.decision;
-          const decisionProv =
-            decisionKind === 'google-decision'
-              ? createGoogleDecisionProvider(
-                  {
-                    id: providerId || 'inline-test',
-                    model,
-                    baseUrl: cleanBase,
-                    ...(apiKey ? { apiKey } : {}),
-                    ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                    ...(epOverride ? { endpointUrl: epOverride } : {}),
-                  },
-                  fetchFn,
-                )
-              : decisionKind === 'openai-moderation'
-                ? createOpenAiModerationProvider(
-                    {
-                      id: providerId || 'inline-test',
-                      model,
-                      baseUrl: cleanBase,
-                      ...(apiKey ? { apiKey } : {}),
-                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                      ...(epOverride ? { endpointUrl: epOverride } : {}),
-                    },
-                    fetchFn,
-                  )
-                : createRerankDecisionProvider(
-                    {
-                      id: providerId || 'inline-test',
-                      model,
-                      baseUrl: cleanBase,
-                      ...(apiKey ? { apiKey } : {}),
-                      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
-                      ...(epOverride ? { endpointUrl: epOverride } : {}),
-                    },
-                    fetchFn,
-                  );
+          const decisionProv = createDedicatedDecisionProvider(
+            decisionKind,
+            {
+              id: providerId || 'inline-test',
+              model,
+              baseUrl: cleanBase,
+              ...(apiKey ? { apiKey } : {}),
+              ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+              ...(epOverride ? { endpointUrl: epOverride } : {}),
+            },
+            fetchFn,
+          );
           try {
             await decisionProv.decide({
               instruction: 'Connectivity check. Reply OK.',

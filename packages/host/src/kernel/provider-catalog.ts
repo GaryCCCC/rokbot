@@ -52,6 +52,7 @@ export const COMMON_PROVIDER_CATALOG: readonly CommonProviderPreset[] = [
       { id: 'gpt-4o-mini-tts', displayName: 'GPT-4o Mini TTS', modality: 'tts' },
       { id: 'tts-1', displayName: 'TTS 1', modality: 'tts' },
       { id: 'gpt-4o-realtime-preview', displayName: 'GPT-4o Realtime', modality: 'realtime' },
+      { id: 'gpt-6-luna', displayName: 'GPT-6 Luna (Decision)', modality: 'decision' },
       { id: 'omni-moderation-latest', displayName: 'Omni Moderation', modality: 'decision' },
     ],
     badge: 'Official',

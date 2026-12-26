@@ -43,10 +43,8 @@ import { createCursorChatFetch, fetchCursorModels } from './providers/cursor-ada
 import { DemoLlmProvider } from './providers/demo.js';
 import {
   createChatClassifierDecisionProvider,
-  createGoogleDecisionProvider,
-  createOpenAiModerationProvider,
+  createDedicatedDecisionProvider,
   createProvider,
-  createRerankDecisionProvider,
   detectDecisionProviderKind,
   type DecisionProvider,
 } from './providers/index.js';
@@ -1340,51 +1338,18 @@ export class ModelRouter {
       modelId,
       { supportedGenerationMethods },
     );
-    if (kind === 'google-decision') {
+    if (kind !== 'chat-classifier') {
       return {
         providerId: provCfg.id,
         model: modelId,
-        provider: createGoogleDecisionProvider(
+        provider: createDedicatedDecisionProvider(
+          kind,
           {
             id: provCfg.id,
             model: modelId,
             baseUrl,
             apiKey,
             authMode,
-            ...(headers ? { headers } : {}),
-            ...(endpointUrl ? { endpointUrl } : {}),
-          },
-          this.opts.fetchImpl,
-        ),
-      };
-    }
-    if (kind === 'openai-moderation') {
-      return {
-        providerId: provCfg.id,
-        model: modelId,
-        provider: createOpenAiModerationProvider(
-          {
-            id: provCfg.id,
-            model: modelId,
-            baseUrl,
-            apiKey,
-            ...(headers ? { headers } : {}),
-            ...(endpointUrl ? { endpointUrl } : {}),
-          },
-          this.opts.fetchImpl,
-        ),
-      };
-    }
-    if (kind === 'rerank') {
-      return {
-        providerId: provCfg.id,
-        model: modelId,
-        provider: createRerankDecisionProvider(
-          {
-            id: provCfg.id,
-            model: modelId,
-            baseUrl,
-            apiKey,
             ...(headers ? { headers } : {}),
             ...(endpointUrl ? { endpointUrl } : {}),
           },
@@ -2207,40 +2172,15 @@ export class ModelRouter {
         const buildDecisionTestProvider = (tok?: string, customFetch?: FetchLike): DecisionProvider => {
           const effBase = magpieRuntime?.baseUrl || baseUrl;
           const effKey = magpieRuntime?.apiKey || tok;
-          if (decisionKind === 'google-decision') {
-            return createGoogleDecisionProvider(
+          if (decisionKind !== 'chat-classifier') {
+            return createDedicatedDecisionProvider(
+              decisionKind,
               {
                 id: providerId,
                 model,
                 baseUrl: effBase,
                 ...(effKey ? { apiKey: effKey } : {}),
                 ...(isOAuth ? { authMode: 'oauth' as const } : {}),
-                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-                ...(epOverride ? { endpointUrl: epOverride } : {}),
-              },
-              customFetch ?? this.opts.fetchImpl,
-            );
-          }
-          if (decisionKind === 'openai-moderation') {
-            return createOpenAiModerationProvider(
-              {
-                id: providerId,
-                model,
-                baseUrl: effBase,
-                ...(effKey ? { apiKey: effKey } : {}),
-                ...(mergedHeaders ? { headers: mergedHeaders } : {}),
-                ...(epOverride ? { endpointUrl: epOverride } : {}),
-              },
-              customFetch ?? this.opts.fetchImpl,
-            );
-          }
-          if (decisionKind === 'rerank') {
-            return createRerankDecisionProvider(
-              {
-                id: providerId,
-                model,
-                baseUrl: effBase,
-                ...(effKey ? { apiKey: effKey } : {}),
                 ...(mergedHeaders ? { headers: mergedHeaders } : {}),
                 ...(epOverride ? { endpointUrl: epOverride } : {}),
               },
@@ -2878,7 +2818,11 @@ export class ModelRouter {
             headers['x-api-key'] = tok;
           }
         } else if (tok) {
-          headers.Authorization = `Bearer ${tok}`;
+          if (!isOAuth && (isGeminiNative || /\/v1beta(?:\/|$)/i.test(baseUrl))) {
+            headers['x-goog-api-key'] = tok;
+          } else {
+            headers.Authorization = `Bearer ${tok}`;
+          }
         }
         const oauthHeaders = isOAuth ? this.buildOAuthHeaders(oauthProviderId, tok, chatgptAccountId) : undefined;
         if (oauthHeaders) {
