@@ -2940,7 +2940,7 @@ export class ModelRouter {
             headers['x-api-key'] = tok;
           }
         } else if (tok) {
-          if (!isOAuth && (isGeminiNative || /\/v1beta(?:\/|$)/i.test(baseUrl))) {
+          if (!isOAuth && (isGeminiNative || (/\/v1beta(?:\/|$)/i.test(baseUrl) && !/\/openai(?:\/|$)/i.test(baseUrl)))) {
             headers['x-goog-api-key'] = tok;
           } else {
             headers.Authorization = `Bearer ${tok}`;

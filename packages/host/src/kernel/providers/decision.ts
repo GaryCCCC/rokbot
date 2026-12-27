@@ -347,6 +347,20 @@ function extractAnswerRecordTextAndScore(
     return { text, score };
   }
 
+  const boolAnswer =
+    typeof rec.value === 'boolean'
+      ? rec.value
+      : typeof rec.answer === 'boolean'
+        ? rec.answer
+        : undefined;
+  if (boolAnswer !== undefined) {
+    const pos = candidates && candidates.length >= 1 ? candidates[0]! : 'YES';
+    const neg = candidates && candidates.length >= 2 ? candidates[1]! : 'NO';
+    const text = boolAnswer ? pos : neg;
+    const score = confidence ?? (boolAnswer ? 1 : 0);
+    return { text, score };
+  }
+
   if (typeof rec.score === 'number' && Number.isFinite(rec.score)) {
     const legendObj =
       rec.legend && typeof rec.legend === 'object' && !Array.isArray(rec.legend)

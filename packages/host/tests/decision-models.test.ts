@@ -144,6 +144,7 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
     const res = await router.syncCatalog({ providerId: 'prov-google', autoImportChatProfiles: true });
     expect(res.ok).toBe(true);
     expect(syncHeaders[0]?.['x-goog-api-key']).toBe('gkey-test');
+    expect(syncHeaders[0]?.Authorization).toBeUndefined();
     // Live gemini-decision-1 + built-in gemini-decision-2 from gemini-free provider catalog
     expect(res.counts?.decision).toBe(2);
     expect(res.counts?.chat).toBe(1);
@@ -151,6 +152,43 @@ describe('Phase 0: decision modality classification and catalog isolation', () =
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-1')).toBe(false);
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-decision-2')).toBe(false);
     expect(updatedCfg.profiles.some((p) => p.model === 'gemini-2.5-flash')).toBe(true);
+
+    // /v1beta/openai endpoints must retain Authorization: Bearer instead of x-goog-api-key
+    db.saveModelConfig(
+      {
+        version: 1,
+        providers: [
+          {
+            id: 'prov-google-oa',
+            name: 'Google OpenAI Compat',
+            apiFormat: 'openai',
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+            apiKey: 'gkey-oa-test',
+          },
+        ],
+        profiles: [],
+        defaultRoute: null,
+        botRoutes: {},
+        scenarioRoutes: {},
+      },
+      'ok',
+      null,
+    );
+    const oaSyncHeaders: Record<string, string>[] = [];
+    const oaRouter = new ModelRouter(db, {
+      forceDemo: false,
+      fetchImpl: async (_url, init) => {
+        oaSyncHeaders.push((init.headers ?? {}) as Record<string, string>);
+        return new Response(
+          JSON.stringify({ data: [{ id: 'gemini-2.5-flash' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    const oaRes = await oaRouter.syncCatalog({ providerId: 'prov-google-oa', autoImportChatProfiles: false });
+    expect(oaRes.ok).toBe(true);
+    expect(oaSyncHeaders[0]?.Authorization).toBe('Bearer gkey-oa-test');
+    expect(oaSyncHeaders[0]?.['x-goog-api-key']).toBeUndefined();
   });
 });
 
@@ -299,6 +337,45 @@ describe('Phase 1A: DecisionProvider adapters', () => {
         },
       ],
     });
+
+    // Predicate (< 2 candidates) boolean responses (`value` / `answer`) are also parsed cleanly
+    const oaPredTrue = createOpenAiDecisionProvider(
+      { id: 'prov-oa', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-oa' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            answers: [{ name: 'decision', type: 'predicate', value: true, confidence: 0.91 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const predTrueRes = await oaPredTrue.decide({
+      instruction: 'Is this safe?',
+      input: 'echo hi',
+      candidates: ['YES'],
+    });
+    expect(predTrueRes.label).toBe('YES');
+    expect(predTrueRes.score).toBe(0.91);
+
+    const oaPredFalse = createOpenAiDecisionProvider(
+      { id: 'prov-oa', model: 'gpt-6-luna', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-oa' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            model: 'gpt-6-luna',
+            answers: [{ name: 'decision', type: 'predicate', answer: false }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+    const predFalseRes = await oaPredFalse.decide({
+      instruction: 'Is this safe?',
+      input: 'rm -rf /',
+      candidates: [],
+    });
+    expect(predFalseRes.label).toBe('NO');
+    expect(predFalseRes.score).toBe(0);
 
     const sysCaptured: Array<{ url: string; body: Record<string, unknown> }> = [];
     const sysProv = createSystemOneDecisionProvider(
