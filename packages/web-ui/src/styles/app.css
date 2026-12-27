@@ -750,11 +750,20 @@ html.rok-transparent-shell #root {
   overflow: auto;
 }
 
-@media (min-width: 1024px) {
-  .rok-table-fullscreen .rok-table-wrap th,
-  .rok-table-fullscreen .rok-table-wrap td {
-    max-width: min(460px, 38vw);
-  }
+.rok-table-fullscreen > .rok-table-wrap {
+  overflow: visible;
+  width: 100%;
+  max-width: none;
+}
+
+.rok-table-fullscreen .rok-table-wrap table {
+  width: 100%;
+  min-width: 100%;
+}
+
+.rok-table-fullscreen .rok-table-wrap th,
+.rok-table-fullscreen .rok-table-wrap td {
+  max-width: none;
 }
 
 .rok-table-wrap tr {
@@ -768,6 +777,7 @@ html.rok-transparent-shell #root {
 .rok-table-wrap th {
   position: sticky;
   top: 0;
+  z-index: 1;
   background-color: var(--rok-bg-card);
   border-bottom: 1px solid var(--rok-stroke-soft);
   font-weight: 600;
@@ -944,6 +954,58 @@ html.rok-transparent-shell #root {
 [data-theme="dark"] .rok-scrolling::-webkit-scrollbar-thumb:hover,
 .dark .rok-scrolling::-webkit-scrollbar-thumb:hover {
   background-color: rgba(210, 210, 224, 0.54);
+}
+
+/* Keep table scrollbars visible at rest so desktop mouse users can see and drag horizontal/vertical thumbs */
+.rok-table-wrap,
+.rok-table-fullscreen {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(120, 120, 128, 0.34) transparent;
+}
+
+.rok-table-wrap::-webkit-scrollbar,
+.rok-table-fullscreen::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.rok-table-wrap::-webkit-scrollbar-thumb,
+.rok-table-fullscreen::-webkit-scrollbar-thumb {
+  background-color: rgba(120, 120, 128, 0.34);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.rok-table-wrap::-webkit-scrollbar-thumb:hover,
+.rok-table-fullscreen::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(120, 120, 128, 0.58);
+}
+
+.rok-table-wrap::-webkit-scrollbar-corner,
+.rok-table-fullscreen::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+[data-theme="dark"] .rok-table-wrap,
+.dark .rok-table-wrap,
+[data-theme="dark"] .rok-table-fullscreen,
+.dark .rok-table-fullscreen {
+  scrollbar-color: rgba(210, 210, 224, 0.34) transparent;
+}
+
+[data-theme="dark"] .rok-table-wrap::-webkit-scrollbar-thumb,
+.dark .rok-table-wrap::-webkit-scrollbar-thumb,
+[data-theme="dark"] .rok-table-fullscreen::-webkit-scrollbar-thumb,
+.dark .rok-table-fullscreen::-webkit-scrollbar-thumb {
+  background-color: rgba(210, 210, 224, 0.34);
+}
+
+[data-theme="dark"] .rok-table-wrap::-webkit-scrollbar-thumb:hover,
+.dark .rok-table-wrap::-webkit-scrollbar-thumb:hover,
+[data-theme="dark"] .rok-table-fullscreen::-webkit-scrollbar-thumb:hover,
+.dark .rok-table-fullscreen::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(210, 210, 224, 0.58);
 }
 
 /* Hide scrollbars cleanly where horizontal tab bars or suggestion chips scroll */

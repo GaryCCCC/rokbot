@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -130,5 +132,28 @@ describe('Responsive elastic sizing for content viewer modals', () => {
     const dialog = modalRoot.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog.className).toContain('sm:max-w-[min(92vw,1160px)]');
     expect(dialog.className).not.toContain('max-w-3xl');
+  });
+
+  it('Table fullscreen modal fits window width without nested horizontal scrollers and keeps table scrollbars visible at rest', () => {
+    const md = [
+      '| Principle | Plain Meaning | Consequence |',
+      '| --- | --- | --- |',
+      '| Single Source of Truth | Keep one authoritative config | Drift between files |',
+    ].join('\n');
+
+    render(<MarkdownContent content={md} />);
+    fireEvent.click(screen.getByTestId('table-fullscreen-btn'));
+
+    const modalRoot = screen.getByTestId('table-fullscreen-modal');
+    const dialog = modalRoot.querySelector('[role="dialog"]') as HTMLElement;
+    const modalBody = dialog.lastElementChild as HTMLElement;
+    expect(modalBody.className).toContain('min-w-0');
+
+    const css = fs.readFileSync(path.resolve(__dirname, '../src/styles/app.css'), 'utf8');
+    expect(css).toMatch(/\.rok-table-fullscreen\s*>\s*\.rok-table-wrap\s*\{[^}]*overflow:\s*visible/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s+\.rok-table-wrap\s+table\s*\{[^}]*width:\s*100%/s);
+    expect(css).toMatch(/\.rok-table-fullscreen\s+\.rok-table-wrap\s+th,\s*\.rok-table-fullscreen\s+\.rok-table-wrap\s+td\s*\{[^}]*max-width:\s*none/s);
+    expect(css).toMatch(/\.rok-table-wrap,\s*\.rok-table-fullscreen\s*\{[^}]*scrollbar-color:\s*rgba\(/s);
+    expect(css).toMatch(/\[data-theme="dark"\]\s+\.rok-table-fullscreen[^{]*\{[^}]*scrollbar-color:\s*rgba\(/s);
   });
 });
