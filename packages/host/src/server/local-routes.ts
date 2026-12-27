@@ -20,6 +20,7 @@ import {
   buildAdvisorPrompt,
   parseAdvisorResult,
   stripBareMarkdownForRewrite,
+  type AdvisorButton,
   type AdvisorConfig,
   type AdvisorResultView,
   type AdvisorResultViewKind,
@@ -248,6 +249,10 @@ function isDefaultSeededQuickPhrases(
   );
 }
 
+function formatQuickPhraseLabel(text: string): string {
+  return text.length > 24 ? `${text.slice(0, 24)}…` : text;
+}
+
 function migrateQuickPhrasesIntoAdvisor(
   advisor: AdvisorConfig,
   phrases: ReadonlyArray<{ id: string; text: string }>,
@@ -257,26 +262,31 @@ function migrateQuickPhrasesIntoAdvisor(
   const existingShortcutTexts = new Set(
     advisor.advisorConfig.buttons
       .filter((b) => b.kind === 'shortcut')
-      .map((b) => (b.text ?? '').trim()),
+      .map((b) => (b.text ?? '').trim().toLowerCase()),
   );
-  const migrated = phrases
-    .filter((p) => {
-      const text = p.text.trim();
-      return Boolean(text) && !existingIds.has(p.id) && !existingShortcutTexts.has(text);
-    })
-    .map((p, i) => ({
-      id: p.id,
+  const migrated: AdvisorButton[] = [];
+  for (const p of phrases) {
+    const id = typeof p.id === 'string' ? p.id.trim() : '';
+    const text = typeof p.text === 'string' ? p.text.trim() : '';
+    const textKey = text.toLowerCase();
+    if (!id || id.length > 64 || !text) continue;
+    if (existingIds.has(id) || existingShortcutTexts.has(textKey)) continue;
+    existingIds.add(id);
+    existingShortcutTexts.add(textKey);
+    migrated.push({
+      id,
       kind: 'shortcut' as const,
       group: '我的快捷指令',
-      label: p.text.length > 24 ? `${p.text.slice(0, 24)}…` : p.text,
+      label: formatQuickPhraseLabel(text),
       icon: '⚡',
       placement: 'menu' as const,
-      order: 100 + i,
-      text: p.text,
+      order: 100 + migrated.length,
+      text,
       builtin: false,
       risk: 'low' as const,
       enabled: true,
-    }));
+    });
+  }
   if (migrated.length === 0) return advisor;
   return {
     ...advisor,
@@ -285,6 +295,29 @@ function migrateQuickPhrasesIntoAdvisor(
       buttons: [...advisor.advisorConfig.buttons, ...migrated],
     },
   };
+}
+
+function syncQuickPhrasesFromAdvisorUpdate(
+  prevAdvisor: AdvisorConfig,
+  nextAdvisor: AdvisorConfig,
+  phrases: ReadonlyArray<{ id: string; text: string }>,
+): { id: string; text: string }[] {
+  const prevIds = new Set(prevAdvisor.advisorConfig.buttons.map((b) => b.id));
+  const nextById = new Map(nextAdvisor.advisorConfig.buttons.map((b) => [b.id, b]));
+  const result: { id: string; text: string }[] = [];
+  for (const p of phrases) {
+    const nextBtn = nextById.get(p.id);
+    if (!nextBtn && prevIds.has(p.id)) {
+      // User explicitly deleted this migrated shortcut from advisorConfig.buttons
+      continue;
+    }
+    if (nextBtn && nextBtn.kind === 'shortcut' && !nextBtn.builtin && nextBtn.text?.trim()) {
+      result.push({ id: p.id, text: nextBtn.text.trim().slice(0, 200) });
+    } else {
+      result.push({ ...p });
+    }
+  }
+  return result;
 }
 
 function buildDemoAdvisorFallback(
@@ -1677,6 +1710,8 @@ export async function handleLocalRoute(
     if (typeof patch.advisorEnhancedEnabled === 'boolean') next.advisor.advisorEnhancedEnabled = patch.advisorEnhancedEnabled;
     if (patch.advisorStrategyStyle === 'poteto' || patch.advisorStrategyStyle === 'engineering') next.advisor.advisorStrategyStyle = patch.advisorStrategyStyle;
     if (patch.shortcutClickMode === 'insert' || patch.shortcutClickMode === 'send') next.advisor.shortcutClickMode = patch.shortcutClickMode;
+    const prevAdvisor = cur.advisor;
+    let advisorButtonsExplicitlyUpdated = false;
     if (patch.advisorConfig !== undefined) {
       if (!patch.advisorConfig || typeof patch.advisorConfig !== 'object' || Array.isArray(patch.advisorConfig)) {
         throw badRequest('advisorConfig must be an object');
@@ -1692,6 +1727,9 @@ export async function handleLocalRoute(
         throw badRequest(`Invalid advisorConfig: ${parsed.error.issues[0]?.message ?? 'validation failed'}`);
       }
       next.advisor = parsed.data;
+      if ('buttons' in (patch.advisorConfig as Record<string, unknown>)) {
+        advisorButtonsExplicitlyUpdated = true;
+      }
     }
     if (patch.advisor !== undefined) {
       if (!patch.advisor || typeof patch.advisor !== 'object' || Array.isArray(patch.advisor)) {
@@ -1702,25 +1740,33 @@ export async function handleLocalRoute(
         throw badRequest(`Invalid advisor: ${parsed.error.issues[0]?.message ?? 'validation failed'}`);
       }
       next.advisor = parsed.data;
+      advisorButtonsExplicitlyUpdated = true;
     }
     if (patch.quickPhrases !== undefined) {
       if (!Array.isArray(patch.quickPhrases)) throw badRequest('quickPhrases must be an array');
       if (patch.quickPhrases.length > 50) throw badRequest('quickPhrases max count is 50');
       const seenTexts = new Set<string>();
+      const seenIds = new Set<string>();
       const cleaned: { id: string; text: string }[] = [];
       for (const item of patch.quickPhrases) {
         if (!item || typeof item !== 'object') continue;
         const p = item as Record<string, unknown>;
         const text = typeof p.text === 'string' ? p.text.replace(/\s+/g, ' ').trim() : '';
         if (!text || text.length > 200) throw badRequest('quickPhrase text must be 1..200 chars');
+        const rawId = typeof p.id === 'string' ? p.id.trim() : '';
+        if (rawId.length > 64) throw badRequest('quickPhrase id must be <= 64 chars');
         const key = text.toLowerCase();
         if (seenTexts.has(key)) continue;
+        const id = rawId || `qp-${uuid().slice(0, 8)}`;
+        if (seenIds.has(id)) continue;
         seenTexts.add(key);
-        const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `qp-${uuid().slice(0, 8)}`;
+        seenIds.add(id);
         cleaned.push({ id, text });
       }
       next.quickPhrases = cleaned;
       next.advisor = migrateQuickPhrasesIntoAdvisor(next.advisor, cleaned);
+    } else if (advisorButtonsExplicitlyUpdated) {
+      next.quickPhrases = syncQuickPhrasesFromAdvisorUpdate(prevAdvisor, next.advisor, next.quickPhrases);
     }
     next.updatedAt = new Date().toISOString();
     deps.db.setJsonScope(scope, next);
@@ -1747,8 +1793,9 @@ export async function handleLocalRoute(
     }
     const phrase = { id: `qp-${uuid().slice(0, 8)}`, text };
     const phrases = [...cur.quickPhrases, phrase];
+    const nextAdvisor = migrateQuickPhrasesIntoAdvisor(cur.advisor, [phrase]);
     const updatedAt = new Date().toISOString();
-    deps.db.setJsonScope(scope, { ...cur, quickPhrases: phrases, updatedAt });
+    deps.db.setJsonScope(scope, { ...cur, quickPhrases: phrases, advisor: nextAdvisor, updatedAt });
     sendJson(res, 200, { ok: true, phrase, quickPhrases: phrases, updatedAt });
     return true;
   }
@@ -1767,8 +1814,18 @@ export async function handleLocalRoute(
     for (const p of phrases) {
       if (!ids.includes(p.id)) reordered.push(p);
     }
+    const orderMap = new Map(reordered.map((p, idx) => [p.id, 100 + idx]));
+    const syncedButtons = cur.advisor.advisorConfig.buttons.map((b) =>
+      b.kind === 'shortcut' && !b.builtin && orderMap.has(b.id)
+        ? { ...b, order: orderMap.get(b.id)! }
+        : b,
+    );
+    const nextAdvisor: AdvisorConfig = {
+      ...cur.advisor,
+      advisorConfig: { ...cur.advisor.advisorConfig, buttons: syncedButtons },
+    };
     const updatedAt = new Date().toISOString();
-    deps.db.setJsonScope(scope, { ...cur, quickPhrases: reordered, updatedAt });
+    deps.db.setJsonScope(scope, { ...cur, quickPhrases: reordered, advisor: nextAdvisor, updatedAt });
     sendJson(res, 200, { ok: true, quickPhrases: reordered, updatedAt });
     return true;
   }
@@ -1783,8 +1840,15 @@ export async function handleLocalRoute(
     if (idx === -1) throw notFound(`quick phrase not found: ${id}`);
     if (method === 'DELETE') {
       const filtered = phrases.filter((p) => p.id !== id);
+      const syncedButtons = cur.advisor.advisorConfig.buttons.filter(
+        (b) => !(b.id === id && b.kind === 'shortcut' && !b.builtin),
+      );
+      const nextAdvisor: AdvisorConfig = {
+        ...cur.advisor,
+        advisorConfig: { ...cur.advisor.advisorConfig, buttons: syncedButtons },
+      };
       const updatedAt = new Date().toISOString();
-      deps.db.setJsonScope(scope, { ...cur, quickPhrases: filtered, updatedAt });
+      deps.db.setJsonScope(scope, { ...cur, quickPhrases: filtered, advisor: nextAdvisor, updatedAt });
       sendJson(res, 200, { ok: true, quickPhrases: filtered, updatedAt });
       return true;
     }
@@ -1795,9 +1859,27 @@ export async function handleLocalRoute(
       if (phrases.some((p, i) => i !== idx && p.text.toLowerCase() === text.toLowerCase())) {
         throw new HttpError(409, 'duplicate quick phrase');
       }
+      const oldText = phrases[idx]!.text;
       const updated = phrases.map((p) => (p.id === id ? { ...p, text } : p));
+      let matchedButton = false;
+      const syncedButtons = cur.advisor.advisorConfig.buttons.map((b) => {
+        if (b.id === id && b.kind === 'shortcut' && !b.builtin) {
+          matchedButton = true;
+          const prevAutoLabel = formatQuickPhraseLabel(oldText);
+          const nextLabel = b.label === prevAutoLabel || b.label === oldText ? formatQuickPhraseLabel(text) : b.label;
+          return { ...b, text, label: nextLabel };
+        }
+        return b;
+      });
+      let nextAdvisor: AdvisorConfig = {
+        ...cur.advisor,
+        advisorConfig: { ...cur.advisor.advisorConfig, buttons: syncedButtons },
+      };
+      if (!matchedButton) {
+        nextAdvisor = migrateQuickPhrasesIntoAdvisor(nextAdvisor, [{ id, text }]);
+      }
       const updatedAt = new Date().toISOString();
-      deps.db.setJsonScope(scope, { ...cur, quickPhrases: updated, updatedAt });
+      deps.db.setJsonScope(scope, { ...cur, quickPhrases: updated, advisor: nextAdvisor, updatedAt });
       sendJson(res, 200, { ok: true, quickPhrases: updated, updatedAt });
       return true;
     }

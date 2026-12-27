@@ -1,5 +1,5 @@
 import React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_ADVISOR_BUTTONS,
@@ -204,6 +204,76 @@ describe('PromptAdvisorToolbar (M2)', () => {
 
     fireEvent.mouseDown(screen.getByTestId('outside-area'));
     expect(screen.queryByTestId('shortcut-compact-menu')).toBeNull();
+  });
+
+  it('dynamically collapses to compact pills on wide-bar overflow and expands back when space permits', async () => {
+    const activeCallbacks = new Set<ResizeObserverCallback>();
+    const OriginalRO = globalThis.ResizeObserver;
+    class MockResizeObserver {
+      cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        activeCallbacks.add(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        activeCallbacks.delete(this.cb);
+      }
+    }
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+
+    try {
+      const longButtons = DEFAULT_ADVISOR_BUTTONS.map((b, i) =>
+        i === 0 ? { ...b, label: '超长自定义参谋按钮名称用于触发动态溢出检测' } : b,
+      );
+      render(
+        <PromptAdvisorToolbar
+          buttons={longButtons}
+          strategies={DEFAULT_ADVISOR_STRATEGIES}
+          draftText="草稿"
+          loading={false}
+          onRunAdvisor={vi.fn()}
+          onTriggerShortcut={vi.fn()}
+        />,
+      );
+
+      const root = screen.getByTestId('advisor-toolbar');
+      const wide = screen.getByTestId('advisor-toolbar-wide');
+      const compact = screen.getByTestId('advisor-toolbar-compact');
+
+      // Simulate overflow: wide bar needs 920px inside a 720px container
+      let rootWidth = 720;
+      let wideClientWidth = 700;
+      let wideScrollWidth = 920;
+      Object.defineProperty(root, 'clientWidth', { configurable: true, get: () => rootWidth });
+      Object.defineProperty(wide, 'clientWidth', { configurable: true, get: () => wideClientWidth });
+      Object.defineProperty(wide, 'scrollWidth', { configurable: true, get: () => wideScrollWidth });
+
+      // Trigger ResizeObserver -> collapses to compact pills
+      act(() => {
+        activeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      });
+      await waitFor(() => {
+        expect(compact.className).toContain('flex');
+        expect(compact.className).not.toContain('sm:hidden');
+        expect(wide.className).toContain('hidden');
+      });
+
+      // Now container widens to 960px (>= threshold 936px) -> expands back to wide single-line bar
+      rootWidth = 960;
+      wideClientWidth = 940;
+      wideScrollWidth = 920;
+      act(() => {
+        activeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      });
+      await waitFor(() => {
+        expect(wide.className).toContain('sm:flex');
+        expect(compact.className).toContain('sm:hidden');
+      });
+    } finally {
+      globalThis.ResizeObserver = OriginalRO;
+    }
   });
 
   it('fills empty draft and newline-appends on subsequent shortcut clicks without auto-sending', () => {

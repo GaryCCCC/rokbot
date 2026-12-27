@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Loader2 } from 'lucide-react';
 import {
   DEFAULT_ADVISOR_BUTTONS,
@@ -25,8 +25,6 @@ export function applyShortcutTextToDraft(currentDraft: string, shortcutText: str
   return currentDraft.trim().length > 0 ? `${currentDraft}\n${text}` : text;
 }
 
-const TOOLBAR_COMPACT_BREAKPOINT_PX = 660;
-
 type OpenMenu = 'none' | 'more-advisor' | 'shortcut' | 'compact-advisor' | 'compact-shortcut';
 
 export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
@@ -40,26 +38,68 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
   onTriggerShortcut,
 }) => {
   const [openMenu, setOpenMenu] = useState<OpenMenu>('none');
-  const [measuredNarrow, setMeasuredNarrow] = useState<boolean | null>(null);
+  const [isOverflowing, setIsOverflowing] = useState(false);
+  const isOverflowingRef = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const wideRef = useRef<HTMLDivElement>(null);
+  const overflowThresholdRef = useRef<number>(0);
+
+  const effectiveStrategies = strategies.length > 0 ? strategies : DEFAULT_ADVISOR_STRATEGIES;
+  const effectiveButtons = buttons.length > 0 ? buttons : DEFAULT_ADVISOR_BUTTONS;
+
+  const barSignature = useMemo(
+    () =>
+      effectiveButtons
+        .filter((b) => b.enabled !== false && b.placement === 'bar')
+        .map((b) => `${b.id}:${b.icon ?? ''}:${b.label}:${b.order}`)
+        .join('|'),
+    [effectiveButtons],
+  );
+
+  // Re-evaluate dynamic overflow whenever bar items or container size change
+  const measureOverflow = useCallback(() => {
+    if (compact) return;
+    const rootEl = rootRef.current;
+    const wideEl = wideRef.current;
+    if (!rootEl || !wideEl) return;
+    const containerWidth = rootEl.clientWidth;
+    if (containerWidth <= 0) return;
+
+    if (!isOverflowingRef.current) {
+      const clientW = wideEl.clientWidth;
+      const scrollW = wideEl.scrollWidth;
+      if (clientW > 0 && scrollW > clientW + 1) {
+        overflowThresholdRef.current = scrollW + 16;
+        isOverflowingRef.current = true;
+        setIsOverflowing(true);
+      }
+    } else if (overflowThresholdRef.current > 0 && containerWidth >= overflowThresholdRef.current) {
+      isOverflowingRef.current = false;
+      setIsOverflowing(false);
+    }
+  }, [compact]);
 
   useEffect(() => {
-    const el = rootRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const updateWidth = (width: number) => {
-      if (width > 0) {
-        const next = width < TOOLBAR_COMPACT_BREAKPOINT_PX;
-        setMeasuredNarrow((prev) => (prev === next ? prev : next));
-      }
-    };
-    updateWidth(el.clientWidth);
-    const ro = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width ?? el.clientWidth;
-      updateWidth(width);
+    overflowThresholdRef.current = 0;
+    isOverflowingRef.current = false;
+    setIsOverflowing(false);
+  }, [barSignature, compact]);
+
+  useLayoutEffect(() => {
+    measureOverflow();
+  }, [measureOverflow, barSignature]);
+
+  useEffect(() => {
+    const rootEl = rootRef.current;
+    const wideEl = wideRef.current;
+    if (!rootEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      measureOverflow();
     });
-    ro.observe(el);
+    ro.observe(rootEl);
+    if (wideEl) ro.observe(wideEl);
     return () => ro.disconnect();
-  }, []);
+  }, [measureOverflow]);
 
   useEffect(() => {
     if (openMenu === 'none') return;
@@ -82,9 +122,6 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
       document.removeEventListener('keydown', onKeyDown, true);
     };
   }, [openMenu]);
-
-  const effectiveStrategies = strategies.length > 0 ? strategies : DEFAULT_ADVISOR_STRATEGIES;
-  const effectiveButtons = buttons.length > 0 ? buttons : DEFAULT_ADVISOR_BUTTONS;
 
   const strategyById = useMemo(
     () => new Map(effectiveStrategies.map((s) => [s.id, s])),
@@ -181,10 +218,9 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
   const menuContainerClass =
     'absolute bottom-full mb-1.5 z-40 min-w-[210px] max-w-[300px] max-h-[min(60vh,420px)] overflow-y-auto rounded-[14px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] shadow-[0_12px_32px_rgba(0,0,0,0.16)] p-1.5';
 
-  const forceCompact = compact || measuredNarrow === true;
-  const forceWide = !compact && measuredNarrow === false;
-  const desktopVisibilityClass = forceCompact ? 'hidden' : forceWide ? 'flex' : 'hidden sm:flex';
-  const compactVisibilityClass = forceCompact ? 'flex' : forceWide ? 'hidden' : 'flex sm:hidden';
+  const forceCompact = compact || isOverflowing;
+  const desktopVisibilityClass = forceCompact ? 'hidden' : 'hidden sm:flex';
+  const compactVisibilityClass = forceCompact ? 'flex' : 'flex sm:hidden';
 
   return (
     <div
@@ -192,8 +228,9 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
       data-testid="advisor-toolbar"
       className="rok-composer-overlay pointer-events-auto relative flex items-center gap-1.5 min-h-[28px] bg-gradient-to-t from-[var(--rok-bg-paper)] from-65% via-[var(--rok-bg-paper)]/95 to-transparent pt-2.5 pb-2 -mb-2 -mx-2 px-2"
     >
-      {/* Desktop / wide single-line toolbar (no wrapping) */}
+      {/* Desktop / wide single-line toolbar (no wrapping; dynamically collapses on overflow) */}
       <div
+        ref={wideRef}
         data-testid="advisor-toolbar-wide"
         className={`${desktopVisibilityClass} items-center gap-1 flex-nowrap min-w-0 w-full`}
       >

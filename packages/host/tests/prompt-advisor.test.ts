@@ -419,4 +419,164 @@ describe('enhanced suggestions route', () => {
     expect(buttons.some((b) => b.kind === 'shortcut' && b.text === '补充回归验证')).toBe(true);
     expect(buildAdvisorPrompt({ protectedPrefix: 'KEEP POLICY', strategy: 'review', context: [{ role: 'user', content: 'hello' }] })).toContain('KEEP POLICY');
   });
+
+  it('dedupes duplicate quickPhrases during migration and keeps migration idempotent', async () => {
+    const { server, token, adminUserId } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    // Seed old DB scope directly with duplicate entries (same text / same id)
+    server.db.setJsonScope(`suggestions:${adminUserId}`, {
+      enabled: true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      quickPhrases: [
+        { id: 'qp-dup-1', text: '核对线上指标' },
+        { id: 'qp-dup-2', text: '核对线上指标' },
+        { id: 'qp-dup-1', text: '另一条重复ID' },
+        { id: 'qp-unique', text: '输出回滚步骤' },
+      ],
+      advisor: { advisorEnhancedEnabled: true },
+    });
+
+    const res1 = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(res1.status).toBe(200);
+    const data1 = (await res1.json()) as {
+      advisorConfig: { buttons: Array<{ id: string; kind: string; text?: string }> };
+    };
+    expect(data1.advisorConfig.buttons.filter((b) => b.text === '核对线上指标')).toHaveLength(1);
+    expect(data1.advisorConfig.buttons.filter((b) => b.id === 'qp-dup-1')).toHaveLength(1);
+    expect(data1.advisorConfig.buttons.filter((b) => b.id === 'qp-unique')).toHaveLength(1);
+
+    // Calling GET again (and saving back) must be idempotent
+    const res2 = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    const data2 = (await res2.json()) as {
+      advisorConfig: { buttons: Array<{ id: string; kind: string; text?: string }> };
+    };
+    expect(data2.advisorConfig.buttons.map((b) => b.id)).toEqual(data1.advisorConfig.buttons.map((b) => b.id));
+  });
+
+  it('rejects quickPhrase.id longer than 64 characters with HTTP 400', async () => {
+    const { server, token } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const overlongId = 'q'.repeat(65);
+    const badRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        quickPhrases: [{ id: overlongId, text: '测试超长 ID' }],
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // Boundary: exactly 64 chars is accepted
+    const okRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        quickPhrases: [{ id: 'q'.repeat(64), text: '边界 64 字符 ID' }],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+  });
+
+  it('keeps advisorConfig.buttons in sync across legacy quickPhrases POST/PUT/DELETE/reorder endpoints', async () => {
+    const { server, token } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    // 1. POST legacy phrase -> appears in advisorConfig.buttons
+    const postRes = await fetch(`${server.url}/local/suggestions/phrases`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: '旧接口新增短语' }),
+    });
+    expect(postRes.status).toBe(200);
+    const posted = (await postRes.json()) as { phrase: { id: string; text: string } };
+    const phraseId = posted.phrase.id;
+
+    let settingsRes = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    let settings = (await settingsRes.json()) as {
+      quickPhrases: Array<{ id: string; text: string }>;
+      advisorConfig: { buttons: Array<{ id: string; label: string; text?: string; order: number }> };
+    };
+    expect(settings.advisorConfig.buttons.some((b) => b.id === phraseId && b.text === '旧接口新增短语')).toBe(true);
+
+    // 2. PUT legacy phrase -> updates matching shortcut button text & auto label
+    const putRes = await fetch(`${server.url}/local/suggestions/phrases/${encodeURIComponent(phraseId)}`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ text: '旧接口修改后的短语' }),
+    });
+    expect(putRes.status).toBe(200);
+
+    settingsRes = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    settings = (await settingsRes.json()) as typeof settings;
+    const updatedBtn = settings.advisorConfig.buttons.find((b) => b.id === phraseId);
+    expect(updatedBtn?.text).toBe('旧接口修改后的短语');
+    expect(updatedBtn?.label).toBe('旧接口修改后的短语');
+
+    // 3. DELETE legacy phrase -> removes matching shortcut button
+    const delRes = await fetch(`${server.url}/local/suggestions/phrases/${encodeURIComponent(phraseId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(delRes.status).toBe(200);
+
+    settingsRes = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    settings = (await settingsRes.json()) as typeof settings;
+    expect(settings.advisorConfig.buttons.some((b) => b.id === phraseId)).toBe(false);
+
+    // 4. Deleting a migrated shortcut via M4 settings PUT also removes it from quickPhrases (no resurrection on GET)
+    const post2 = await fetch(`${server.url}/local/suggestions/phrases`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ text: '双向删除校验短语' }),
+    });
+    const p2 = ((await post2.json()) as { phrase: { id: string } }).phrase.id;
+    settingsRes = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    settings = (await settingsRes.json()) as typeof settings;
+    const withoutP2 = settings.advisorConfig.buttons.filter((b) => b.id !== p2);
+    const saveRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ advisorConfig: { buttons: withoutP2 } }),
+    });
+    expect(saveRes.status).toBe(200);
+
+    const afterRes = await fetch(`${server.url}/local/suggestions/settings`, { headers: { Authorization: `Bearer ${token}` } });
+    const afterSettings = (await afterRes.json()) as typeof settings;
+    expect(afterSettings.advisorConfig.buttons.some((b) => b.id === p2)).toBe(false);
+    expect(afterSettings.quickPhrases.some((p) => p.id === p2)).toBe(false);
+  });
+
+  it('validates advisor import payloads on PUT /local/suggestions/settings and rejects invalid schema with 400', async () => {
+    const { server, token } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    // Invalid placement value
+    const badPlacement = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        advisorConfig: {
+          buttons: [
+            { id: 'bad-btn', kind: 'shortcut', label: 'Bad', placement: 'floating', text: 'hi' },
+          ],
+        },
+      }),
+    });
+    expect(badPlacement.status).toBe(400);
+
+    // Missing both refId and text
+    const missingBody = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        advisorConfig: {
+          buttons: [{ id: 'bad-btn-2', kind: 'shortcut', label: 'Missing text', placement: 'menu' }],
+        },
+      }),
+    });
+    expect(missingBody.status).toBe(400);
+  });
 });
