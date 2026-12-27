@@ -1128,6 +1128,8 @@ export const AccountSettingsPanel: React.FC = () => {
 export const DesktopQuickAccessSettingsPanel: React.FC = () => {
   const lang = useSessionStore((s) => s.lang);
   const pushToast = useUiStore((s) => s.pushToast);
+  const cuaIndicatorEnabled = useUiStore((s) => s.cuaIndicatorEnabled);
+  const setCuaIndicatorEnabled = useUiStore((s) => s.setCuaIndicatorEnabled);
   const bridge = getDesktopBridge();
   const isMac =
     bridge?.platform === 'darwin' ||
@@ -1356,36 +1358,64 @@ export const DesktopQuickAccessSettingsPanel: React.FC = () => {
         </section>
       )}
 
-      {bridge.desktopMount && (
+      {(bridge.desktopMount || bridge.cua) && (
         <section className="space-y-2" data-testid="settings-desktop-floating-section">
           <div className="text-[12px] font-medium text-[var(--rok-text-muted)]">
             {bi('桌面悬浮窗', 'Floating Windows', lang)}
           </div>
           <div className="rounded-[16px] bg-[var(--rok-bg-paper)] border border-[var(--rok-border-subtle)] divide-y divide-[var(--rok-border-subtle)] overflow-hidden">
+            {bridge.desktopMount && (
+              <div
+                data-setting-item-id="desktop-quick-access.floating-bot"
+                className="p-4 flex items-center justify-between gap-4"
+              >
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
+                    {bi('在桌面上显示悬浮 Bot', 'Show Floating Bot on Desktop', lang)}
+                  </div>
+                  <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
+                    {bi(
+                      '在桌面角落常驻 Bot 头像，支持快捷切换对话与语音通话状态展示',
+                      'Keep a floating Bot avatar on your desktop for quick chat access and call status',
+                      lang,
+                    )}
+                  </div>
+                </div>
+                <RokBotSwitch
+                  testId="desktop-mount-toggle-switch"
+                  checked={Boolean(desktopMountState?.visible)}
+                  onChange={(checked) => {
+                    const dm = bridge.desktopMount;
+                    if (!dm) return;
+                    const task = checked ? dm.show() : dm.hide();
+                    void task.then((st) => setDesktopMountState(st)).catch(() => undefined);
+                  }}
+                />
+              </div>
+            )}
+
             <div
-              data-setting-item-id="desktop-quick-access.floating-bot"
+              data-setting-item-id="desktop-quick-access.cua-indicator"
               className="p-4 flex items-center justify-between gap-4"
             >
               <div className="min-w-0">
                 <div className="text-[13.5px] font-semibold text-[var(--rok-text-primary)]">
-                  {bi('在桌面上显示悬浮 Bot', 'Show Floating Bot on Desktop', lang)}
+                  {bi('显示 CUA 运行状态提示', 'Show CUA running indicator', lang)}
                 </div>
                 <div className="text-[12px] text-[var(--rok-text-muted)] mt-0.5">
                   {bi(
-                    '在桌面角落常驻 Bot 头像，支持快捷切换对话与语音通话状态展示',
-                    'Keep a floating Bot avatar on your desktop for quick chat access and call status',
+                    '长耗时 CUA 任务运行期间，在屏幕底部悬浮条与当前会话胶囊右侧显示状态与急停提示；关闭后不影响 CUA 执行（仍可用 ⌘/Ctrl+Shift+. 急停）',
+                    'Show the bottom floating bar and active chat header badge during long-running CUA tasks; turning this off hides the UI only (Cmd/Ctrl+Shift+. emergency stop stays available)',
                     lang,
                   )}
                 </div>
               </div>
               <RokBotSwitch
-                testId="desktop-mount-toggle-switch"
-                checked={Boolean(desktopMountState?.visible)}
+                testId="cua-indicator-toggle-switch"
+                checked={cuaIndicatorEnabled}
                 onChange={(checked) => {
-                  const dm = bridge.desktopMount;
-                  if (!dm) return;
-                  const task = checked ? dm.show() : dm.hide();
-                  void task.then((st) => setDesktopMountState(st)).catch(() => undefined);
+                  setCuaIndicatorEnabled(checked);
+                  void bridge.app?.setCuaIndicatorEnabled?.(checked).catch(() => undefined);
                 }}
               />
             </div>
@@ -1403,6 +1433,7 @@ export const ModelsSettingsPanel: React.FC = () => {
   const loadModelSummary = useSessionStore((s) => s.loadModelSummary);
   const switchDefaultModelRoute = useSessionStore((s) => s.switchDefaultModelRoute);
   const switchBotModelRoute = useSessionStore((s) => s.switchBotModelRoute);
+  const switchBotVoiceModelRoute = useSessionStore((s) => s.switchBotVoiceModelRoute);
   const agents = useRosterStore((s) => s.agents);
   const pushToast = useUiStore((s) => s.pushToast);
 
@@ -2423,6 +2454,7 @@ export const ModelsSettingsPanel: React.FC = () => {
               <div className="px-4 pb-3.5 pt-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5 border-t border-[var(--rok-border-subtle)]">
                 {SCENARIOS.map((sc) => {
                   const cur = config.scenarioRoutes?.[sc.key]?.profileId ?? '';
+                  const isVoiceCallScenario = sc.key === 'voiceCall';
                   return (
                     <div
                       key={sc.key}
@@ -2431,13 +2463,26 @@ export const ModelsSettingsPanel: React.FC = () => {
                       <span className="block text-[12px] font-medium text-[var(--rok-text-secondary)]">
                         {bi(sc.zh, sc.en, lang)}
                       </span>
+                      {isVoiceCallScenario && (
+                        <span className="block text-[10.5px] leading-snug text-[var(--rok-text-muted)]">
+                          {bi(
+                            '未设置时默认跟随各 Bot 自身模型；通话时作为低延迟前台，复杂操作异步派单给主线程。',
+                            'Defaults to each Bot’s own model when unset; runs as a fast spoken frontdesk that dispatches tasks to the main thread.',
+                            lang,
+                          )}
+                        </span>
+                      )}
                       <HostModelPicker
                         profiles={summaryProfiles}
                         providers={config.providers}
                         value={cur}
                         defaultProfileId={effectiveDefaultRoute?.profileId ?? null}
                         allowInherit
-                        inheritLabel={bi('沿用默认路由', 'Follow default route', lang)}
+                        inheritLabel={
+                          isVoiceCallScenario
+                            ? bi('跟随 Bot 模型', 'Follow Bot model', lang)
+                            : bi('沿用默认路由', 'Follow default route', lang)
+                        }
                         catalogModelsByProvider={catalogByProvider}
                         allowedModalities={sc.key === 'decisionGate' ? ['decision', 'chat'] : undefined}
                         size="sm"
@@ -2478,7 +2523,40 @@ export const ModelsSettingsPanel: React.FC = () => {
         const configurableBots = agents.filter((a) => !a.isGroup);
         if (configurableBots.length === 0) return null;
         const botRoutesMap = modelSummary?.botRoutes ?? config?.botRoutes ?? {};
-        const botOverrideCount = configurableBots.filter((b) => Boolean(botRoutesMap[b.id]?.profileId)).length;
+        const botVoiceRoutesMap = modelSummary?.botVoiceRoutes ?? config?.botVoiceRoutes ?? {};
+        const globalVoiceProfileId =
+          modelSummary?.voiceCallRoute?.profileId ?? config?.scenarioRoutes?.voiceCall?.profileId ?? '';
+        const botOverrideCount = configurableBots.filter(
+          (b) => Boolean(botRoutesMap[b.id]?.profileId || botVoiceRoutesMap[b.id]?.profileId),
+        ).length;
+        const handleSwitchBotVoice = async (botId: string, nextProfileId: string | null) => {
+          if (savingBotId) return;
+          setSavingBotId(botId);
+          try {
+            await switchBotVoiceModelRoute(botId, { profileId: nextProfileId });
+            if (config) {
+              const nextBotVoiceRoutes = { ...(config.botVoiceRoutes ?? {}) };
+              if (!nextProfileId) delete nextBotVoiceRoutes[botId];
+              else {
+                nextBotVoiceRoutes[botId] = {
+                  profileId: nextProfileId,
+                  effort: nextBotVoiceRoutes[botId]?.effort ?? 'default',
+                };
+              }
+              setConfig({ ...config, botVoiceRoutes: nextBotVoiceRoutes });
+            }
+            pushToast(
+              nextProfileId
+                ? bi('已更新语音通话模型，下一句生效', 'Voice call model updated for next turn', lang)
+                : bi('已恢复跟随 Bot/全局通话模型', 'Voice call model reset to inherit', lang),
+              'success',
+            );
+          } catch (err) {
+            pushToast(err instanceof Error ? err.message : bi('切换失败', 'Switch failed', lang), 'danger');
+          } finally {
+            setSavingBotId(null);
+          }
+        };
         const handleSwitchBot = async (
           botId: string,
           nextProfileId: string | null,
@@ -2665,6 +2743,31 @@ export const ModelsSettingsPanel: React.FC = () => {
                               {bi('重置', 'Reset', lang)}
                             </button>
                           )}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--rok-border-subtle)]/60">
+                          <span className="text-[11px] text-[var(--rok-text-muted)] pl-1">
+                            {bi('语音通话模型', 'Voice call model', lang)}
+                          </span>
+                          <HostModelPicker
+                            profiles={summaryProfiles}
+                            providers={config?.providers}
+                            value={botVoiceRoutesMap[bot.id]?.profileId ?? ''}
+                            defaultProfileId={curPid || globalVoiceProfileId || effectiveDefaultRoute?.profileId || null}
+                            allowInherit
+                            inheritLabel={
+                              globalVoiceProfileId
+                                ? bi('跟随全局通话模型', 'Follow global voice model', lang)
+                                : bi('跟随 Bot 模型', 'Follow Bot model', lang)
+                            }
+                            catalogModelsByProvider={catalogByProvider}
+                            size="pill"
+                            testId={`models-bot-voice-route-select-${bot.id}`}
+                            title={bi(`选择 ${bot.name || bot.id} 语音通话模型`, `Voice call model for ${bot.name || bot.id}`, lang)}
+                            disabled={savingBotId === bot.id}
+                            lang={lang}
+                            onChange={(val) => void handleSwitchBotVoice(bot.id, val || null)}
+                            className="max-w-[195px] rounded-lg"
+                          />
                         </div>
                         {isCustom && curFallbacks.length > 0 && (
                           <div className="ml-8 pl-2.5 border-l-2 border-[var(--rok-border-subtle)] space-y-1.5">

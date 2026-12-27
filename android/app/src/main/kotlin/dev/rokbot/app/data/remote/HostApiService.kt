@@ -183,6 +183,16 @@ internal fun synthesizeModelSummaryFromLegacy(
             botRoutes[agentId] = it
         }
     }
+    val voiceCallRoute = ((cfg["scenarioRoutes"] as? JsonObject)?.get("voiceCall") as? JsonObject)?.let {
+        runCatching { json.decodeFromJsonElement<RouteInfo>(it) }.getOrNull()
+    }
+    val botVoiceRoutes = mutableMapOf<String, RouteInfo>()
+    (cfg["botVoiceRoutes"] as? JsonObject)?.forEach { (agentId, routeElem) ->
+        val routeObj = routeElem as? JsonObject ?: return@forEach
+        runCatching { json.decodeFromJsonElement<RouteInfo>(routeObj) }.getOrNull()?.let {
+            botVoiceRoutes[agentId] = it
+        }
+    }
     val revision = (rawResp["reload"] as? JsonObject)?.get("revision")?.str ?: "0"
     val canConfigure = rawResp["canConfigureModel"]?.boolVal ?: false
     val okFlag = rawResp["ok"]?.boolVal ?: true
@@ -191,6 +201,8 @@ internal fun synthesizeModelSummaryFromLegacy(
         revision = revision,
         defaultRoute = defaultRoute,
         botRoutes = botRoutes,
+        voiceCallRoute = voiceCallRoute,
+        botVoiceRoutes = botVoiceRoutes,
         profiles = summaryProfiles,
         canEditDefaultRoute = canConfigure
     )
@@ -269,9 +281,10 @@ class HostApiService(
             if (!forceRefresh && cachedResolvedGateway != null && freshNow - cachedResolvedAtMs < 15_000L) {
                 return@withLock cachedResolvedGateway
             }
-            val resolved = runCatching { HostApiClient.resolveServer(context) }.getOrNull()
+            val resolved = runCatching { dev.rokbot.nativeapp.GatewayEndpointRouter.resolveGatewayBaseUrl(context) }.getOrNull()
                 ?.trimEnd('/')
                 ?.takeIf { isHttpGatewayUrl(it) }
+                ?: Storage.getDirectFallbackUrl(context).trimEnd('/').takeIf { isHttpGatewayUrl(it) }
                 ?: Storage.getGatewayUrl(context)?.trimEnd('/')?.takeIf { isHttpGatewayUrl(it) }
             if (resolved != null) {
                 cachedResolvedGateway = resolved
@@ -325,9 +338,16 @@ class HostApiService(
             }
             runCatching { okHttpClient.connectionPool.evictAll() }
             runCatching { RokBotApp.evictImageConnections() }
-            if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context) && (longBackground || forceProbe)) {
+            if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context) && Storage.isPreferTailcat(context) && (longBackground || forceProbe)) {
                 runCatching {
-                    dev.rokbot.nativeapp.TailcatManager.get().ensureReadyForForeground(context, longBackground)
+                    val tm = dev.rokbot.nativeapp.TailcatManager.get()
+                    tm.resetRecoveryBackoff()
+                    if (!tm.isFallbackActive()) {
+                        val res = tm.ensureReadyForForeground(context, longBackground)
+                        if (!res.reachable && Storage.getDirectFallbackUrl(context).isNotBlank()) {
+                            tm.markFallbackActive(20_000L)
+                        }
+                    }
                 }
             }
             val resolved = resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
@@ -336,19 +356,26 @@ class HostApiService(
         }
     }
 
-    private suspend fun recoverTransportAndRefreshGateway(): String? = recoveryMutex.withLock {
+    private suspend fun recoverTransportAndRefreshGateway(failedBase: String? = null): String? = recoveryMutex.withLock {
         val now = System.currentTimeMillis()
-        if (now - lastRecoveryAtMs in 0L until 1_500L && !cachedResolvedGateway.isNullOrBlank()) {
+        if (failedBase == null && now - lastRecoveryAtMs in 0L until 1_500L && !cachedResolvedGateway.isNullOrBlank()) {
             return@withLock cachedResolvedGateway?.trimEnd('/')
         }
         invalidateGatewayCache()
         runCatching { okHttpClient.connectionPool.evictAll() }
-        if (gatewayUrlProvider == null && Storage.isTailcatEnabled(context)) {
+        val resolved = if (gatewayUrlProvider == null) {
             runCatching {
-                dev.rokbot.nativeapp.TailcatManager.get().ensureReadyForForeground(context, false)
-            }
+                dev.rokbot.nativeapp.GatewayEndpointRouter.recoverAfterTransportFailure(context, failedBase)
+            }.getOrNull()?.trimEnd('/')?.takeIf { isHttpGatewayUrl(it) }
+                ?: resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
+        } else {
+            resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
         }
-        val resolved = resolveGatewayUrl(forceRefresh = true)?.trimEnd('/')
+        if (resolved != null) {
+            cachedResolvedGateway = resolved
+            cachedResolvedAtMs = System.currentTimeMillis()
+            _liveGatewayUrl.value = resolved
+        }
         lastRecoveryAtMs = System.currentTimeMillis()
         resolved
     }
@@ -382,7 +409,7 @@ class HostApiService(
                     }
                     throw e
                 }
-                resolvedBase = recoverTransportAndRefreshGateway() ?: throw e
+                resolvedBase = recoverTransportAndRefreshGateway(resolvedBase) ?: throw e
             } finally {
                 activeInteractiveCalls.remove(call)
             }
@@ -392,6 +419,17 @@ class HostApiService(
 
     suspend fun getConnectStatus(): ConnectStatusResponse = getJson("/connect/status", fastInteractive = true)
     suspend fun getLocalStatus(): LocalStatusResponse = getJson("/local/status")
+
+    suspend fun getWidgetDeck(
+        timeZone: String = java.util.TimeZone.getDefault().id,
+        context: String = "default",
+        limit: Int = 6
+    ): dev.rokbot.app.widget.WidgetDeckSnapshot? = runCatching {
+        val qTz = encodeSegment(timeZone)
+        val qCtx = encodeSegment(context)
+        val clamped = limit.coerceIn(1, 12)
+        getJson<dev.rokbot.app.widget.WidgetDeckSnapshot>("/local/widget/deck?tz=$qTz&ctx=$qCtx&limit=$clamped")
+    }.getOrNull()
     suspend fun getHostStatus(): HostStatusResponse = rpc("getHostStatus", JsonObject(emptyMap()))
     suspend fun getHostSettings(): HostSettings = rpc("getHostSettings", JsonObject(emptyMap()), fastInteractive = true)
 
@@ -2158,6 +2196,7 @@ class HostApiService(
                     put("profiles", profiles)
                     currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
                     put("botRoutes", JsonObject(existingBotRoutes))
+                    currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
                     currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
                     currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
                     if (rawResp["routingMigrated"]?.boolVal == true) {
@@ -2174,6 +2213,74 @@ class HostApiService(
                 agentId = agentId,
                 applied = "next_turn",
                 wasBusy = false,
+                route = nextRouteModel,
+                revision = rev
+            )
+        }
+    }
+
+    suspend fun switchBotVoiceModelRoute(
+        agentId: String,
+        profileId: String?,
+        effort: String? = null
+    ): SetBotVoiceModelRouteResponse {
+        val body = buildJsonObject {
+            if (profileId.isNullOrBlank()) {
+                put("profileId", JsonNull)
+            } else {
+                put("profileId", profileId)
+            }
+            if (!effort.isNullOrBlank()) {
+                put("effort", effort)
+            }
+        }
+        return try {
+            postJson("/local/agents/${encodeSegment(agentId)}/voice-model", body)
+        } catch (e: HostHttpException) {
+            if (e.statusCode != 404 && e.statusCode != 405 && e.statusCode != 501) throw e
+            val rawResp = getModelConfigRaw() ?: throw e
+            val currentCfg = rawResp["config"] as? JsonObject ?: rawResp
+            val providers = currentCfg["providers"] as? JsonArray ?: JsonArray(emptyList())
+            val profiles = currentCfg["profiles"] as? JsonArray ?: JsonArray(emptyList())
+            val existingVoiceRoutes = (currentCfg["botVoiceRoutes"] as? JsonObject)?.toMutableMap() ?: mutableMapOf()
+            var nextRouteObj: JsonObject? = null
+            var nextRouteModel: RouteInfo? = null
+            if (profileId.isNullOrBlank()) {
+                existingVoiceRoutes.remove(agentId)
+            } else {
+                val existing = existingVoiceRoutes[agentId] as? JsonObject
+                val coercedEffort = coerceLegacyEffort(
+                    profileId = profileId,
+                    requestedEffort = effort ?: existing?.get("effort")?.str,
+                    profiles = profiles
+                )
+                nextRouteObj = buildJsonObject {
+                    put("profileId", profileId)
+                    put("effort", coercedEffort)
+                }
+                existingVoiceRoutes[agentId] = nextRouteObj
+                nextRouteModel = runCatching { json.decodeFromJsonElement<RouteInfo>(nextRouteObj) }.getOrNull()
+            }
+            val saveBody = buildJsonObject {
+                put("version", currentCfg["version"]?.intVal ?: 1)
+                put("providers", providers)
+                put("profiles", profiles)
+                currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
+                currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+                put("botVoiceRoutes", JsonObject(existingVoiceRoutes))
+                currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
+                currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
+                if (rawResp["routingMigrated"]?.boolVal == true) {
+                    put("migrateLegacyRouting", true)
+                }
+            }
+            val saved = putJson<JsonElement>("/local/model", saveBody) as? JsonObject
+            val rev = (saved?.get("reload") as? JsonObject)?.get("revision")?.str
+                ?: (rawResp["reload"] as? JsonObject)?.get("revision")?.str
+                ?: "0"
+            SetBotVoiceModelRouteResponse(
+                ok = true,
+                agentId = agentId,
                 route = nextRouteModel,
                 revision = rev
             )
@@ -2231,6 +2338,7 @@ class HostApiService(
                     put("profiles", profiles)
                     put("defaultRoute", nextDefaultObj ?: JsonNull)
                     currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+                    currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
                     currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
                     currentCfg["adaptiveRouting"]?.let { put("adaptiveRouting", it) }
                     if (rawResp["routingMigrated"]?.boolVal == true) {
@@ -3261,6 +3369,7 @@ class HostApiService(
                 put("effort", effort)
             }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
         }
         return runCatching {
@@ -3290,6 +3399,7 @@ class HostApiService(
             put("profiles", profiles)
             currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             putJsonObject("scenarioRoutes") {
                 prevScenarios?.forEach { (k, v) ->
                     if (k != scenarioKey) put(k, v)
@@ -3408,6 +3518,7 @@ class HostApiService(
             put("profiles", nextProfiles)
             currentCfg["defaultRoute"]?.let { put("defaultRoute", it) }
             currentCfg["botRoutes"]?.let { put("botRoutes", it) }
+            currentCfg["botVoiceRoutes"]?.let { put("botVoiceRoutes", it) }
             currentCfg["scenarioRoutes"]?.let { put("scenarioRoutes", it) }
         }
         return if (runCatching { putJson<JsonElement>("/local/model", nextCfg) }.isSuccess) {
@@ -4125,9 +4236,13 @@ class HostApiService(
                 } catch (e: IOException) {
                     if (e is HostHttpException) throw e
                     if (call.isCanceled()) throw e
-                    if (attempt == 0 && isSafeToRetryOnTransportFailure(method, path, e)) {
-                        base = recoverTransportAndRefreshGateway() ?: throw e
+                    if (attempt == 0 && (isSafeToRetryOnTransportFailure(method, path, e) || isLoopbackFailureWithDirectFallback(base, e))) {
+                        base = recoverTransportAndRefreshGateway(base) ?: throw e
                         continue
+                    }
+                    if (isLoopbackFailureWithDirectFallback(base, e)) {
+                        runCatching { dev.rokbot.nativeapp.TailcatManager.get().markFallbackActive(20_000L) }
+                        invalidateGatewayCache()
                     }
                     runCatching { dev.rokbot.nativeapp.TailcatManager.get().onRequestFailure(context) }
                     throw e
@@ -4139,6 +4254,14 @@ class HostApiService(
             }
             throw HostHttpException(0, "Request failed")
         }
+
+    private fun isLoopbackFailureWithDirectFallback(base: String, err: IOException): Boolean {
+        if (gatewayUrlProvider != null || err is HostHttpException) return false
+        val direct = Storage.getDirectFallbackUrl(context)
+        if (direct.isBlank()) return false
+        val host = runCatching { URI.create(base).host }.getOrNull().orEmpty()
+        return dev.rokbot.nativeapp.GatewayEndpointRouter.isLoopbackHost(host)
+    }
 
     fun parseErrorMessage(code: Int, rawBody: String): String {
         if (rawBody.isNotBlank()) {

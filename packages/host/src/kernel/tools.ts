@@ -22,6 +22,7 @@ import {
   runWebFetch,
   runWebSearch,
   synthesizeSpeechDirect,
+  synthesizeSpeechFromConfigWithResult,
   transcribeAudioDirect,
 } from '../server/external-services.js';
 import { estimateMp3DurationMs, stripMarkdownForSpeech, synthesizeSpeechAudio } from '../server/voice.js';
@@ -2501,7 +2502,7 @@ export class ToolRunner {
     }
   }
 
-  private saveImageAttachment(
+  private async saveImageAttachment(
     agentId: string,
     userId: string,
     fileName: string,
@@ -2510,9 +2511,9 @@ export class ToolRunner {
     width = 96,
     height = 96,
     caption?: string,
-  ): NonNullable<ToolExecutionResult['imageAttachment']> {
+  ): Promise<NonNullable<ToolExecutionResult['imageAttachment']>> {
     const attDir = path.join(this.db.agentsDir, agentId, 'attachments');
-    fs.mkdirSync(attDir, { recursive: true });
+    await fs.promises.mkdir(attDir, { recursive: true });
     const safeName =
       path
         .basename(fileName)
@@ -2520,7 +2521,7 @@ export class ToolRunner {
         .slice(0, 80) || 'image.png';
     const storedName = `${Date.now()}-${uuid().slice(0, 8)}-${safeName}`;
     const absPath = path.join(attDir, storedName);
-    fs.writeFileSync(absPath, buf);
+    await fs.promises.writeFile(absPath, buf);
 
     this.db.db
       .prepare(
@@ -3448,7 +3449,7 @@ export class ToolRunner {
         const buf = generateArtisticAvatarPng(prompt, 256);
         const rawName = String(args.fileName ?? `generated-${Date.now()}.png`).replace(/[^A-Za-z0-9._-]/g, '_');
         const fileName = rawName.includes('.') ? rawName : `${rawName}.png`;
-        const att = this.saveImageAttachment(
+        const att = await this.saveImageAttachment(
           convId,
           userId,
           fileName,
@@ -3476,7 +3477,7 @@ export class ToolRunner {
       const rawName = String(args.fileName ?? `generated-${Date.now()}.${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
       const fileName = rawName.includes('.') ? rawName : `${rawName}.${ext}`;
       const dims = readImageDimensions(buf) ?? { width: 1024, height: 1024 };
-      const att = this.saveImageAttachment(
+      const att = await this.saveImageAttachment(
         convId,
         userId,
         fileName,
@@ -3649,12 +3650,17 @@ export class ToolRunner {
       let resolvedVoice = requestedVoice ?? '';
       let resolvedModel = '';
 
-      if (cfg?.tts?.endpoint?.trim() && cfg.tts.enabled !== false) {
-        const res = await synthesizeSpeechDirect(cfg, {
+      const hasConfiguredTts =
+        cfg?.tts?.enabled !== false &&
+        Boolean(
+          cfg?.tts?.endpoint?.trim() ||
+            cfg?.ttsFallbacks?.some((fb) => fb && fb.enabled !== false && fb.endpoint?.trim()),
+        );
+      if (hasConfiguredTts) {
+        const res = await synthesizeSpeechFromConfigWithResult(this.db.dataDir, {
           text: spokenText,
           voice: requestedVoice,
           speed,
-          dataDir: this.db.dataDir,
           fetchImpl: this.hooks.fetchImpl,
         });
         if (!res.ok) {
@@ -4342,7 +4348,7 @@ export class ToolRunner {
       const rawName = String(args.fileName ?? 'demo-preview.png').replace(/[^A-Za-z0-9._-]/g, '_');
       const fileName = rawName.endsWith('.png') ? rawName : `${rawName}.png`;
       const png = makeDemoPng(96, 96);
-      const att = this.saveImageAttachment(
+      const att = await this.saveImageAttachment(
         convId,
         userId,
         fileName,
@@ -4910,7 +4916,7 @@ export class ToolRunner {
           const dims = readImageDimensions(fileBuf);
           const width = dims?.width ?? 0;
           const height = dims?.height ?? 0;
-          const att = this.saveImageAttachment(convId, userId, safeName, fileBuf, mime, width, height, caption);
+          const att = await this.saveImageAttachment(convId, userId, safeName, fileBuf, mime, width, height, caption);
           return {
             output: {
               ok: true,
@@ -5007,7 +5013,7 @@ export class ToolRunner {
                       : ext === '.gif'
                         ? 'image/gif'
                         : 'image/png';
-                const att = this.saveImageAttachment(
+                const att = await this.saveImageAttachment(
                   convId,
                   userId,
                   path.basename(filePath) || 'image.png',
@@ -5197,7 +5203,7 @@ export class ToolRunner {
             const scale = typeof args.scale === 'number' && args.scale > 0 && args.scale <= 1 ? args.scale : 1;
             const shareToChat = args.shareToChat === true;
             const shot = await client.screenshot(format, 80, scale);
-            const att = this.saveImageAttachment(
+            const att = await this.saveImageAttachment(
               convId,
               userId,
               `box-screenshot.${format === 'jpeg' ? 'jpg' : 'png'}`,
@@ -5292,7 +5298,13 @@ export class ToolRunner {
       const computerId = typeof args.computerId === 'string' && args.computerId.trim() ? args.computerId.trim() : 'local';
       const timeoutMs = typeof args.timeoutMs === 'number' ? args.timeoutMs : 15_000;
       const userRole = this.db.getUserById(userId)?.role ?? 'member';
-      const callerMeta = { userId, role: userRole, hostApproved: opts?.hostApproved === true };
+      const callerMeta = {
+        userId,
+        role: userRole,
+        hostApproved: opts?.hostApproved === true,
+        agentId,
+        conversationAgentId: convId,
+      };
 
       // Resolve target capability to translate native v2 tools cleanly for legacy desktops.
       const resolvedTarget =
@@ -5381,7 +5393,7 @@ export class ToolRunner {
         const ext = mime.includes('jpeg') ? 'jpg' : 'png';
         const shotWidth = result.width ?? 1280;
         const shotHeight = result.height ?? 800;
-        const att = this.saveImageAttachment(
+        const att = await this.saveImageAttachment(
           convId,
           userId,
           `${action === 'cua_zoom' ? 'computer-zoom' : 'computer-screenshot'}.${ext}`,
@@ -5609,7 +5621,7 @@ export class ToolRunner {
         const safeName = safeBase.toLowerCase().endsWith('.png') ? safeBase : `${safeBase}.png`;
         const dims = readImageDimensions(pngBuf);
         const caption = typeof args.caption === 'string' && args.caption.trim() ? args.caption.trim() : undefined;
-        const att = this.saveImageAttachment(convId, userId, safeName, pngBuf, 'image/png', dims?.width ?? 0, dims?.height ?? 0, caption);
+        const att = await this.saveImageAttachment(convId, userId, safeName, pngBuf, 'image/png', dims?.width ?? 0, dims?.height ?? 0, caption);
         const sendToChat = args.sendToChat !== false;
         return {
           output: {

@@ -879,14 +879,14 @@ export const PluginMarketplacePanel: React.FC = () => {
                 <span>{bi('5. 原生电脑控制与扩展运行时', '5. Native Computer Control & Runtime', lang)}</span>
               </div>
               <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
-                {cuaStatus?.enabled === false
-                  ? bi('电脑控制已暂停', 'Computer control paused', lang)
-                  : bi('原生电脑控制与插件沙箱运行中', 'Native computer control & plugin sandbox active', lang)}
+                {cuaStatus?.emergencyStopped
+                  ? bi('本机电脑控制已急停', 'Local computer control emergency stopped', lang)
+                  : bi('原生电脑控制与插件沙箱运行中（默认开启）', 'Native computer control & plugin sandbox active (on by default)', lang)}
               </div>
             </div>
             <button
               type="button"
-              onClick={() => openSettings('computers')}
+              onClick={() => openSettings('computer-control')}
               className="h-8 px-3 rounded-full bg-[var(--rok-bg-card)] border border-[var(--rok-border)] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
               <Plug className="w-3.5 h-3.5" />

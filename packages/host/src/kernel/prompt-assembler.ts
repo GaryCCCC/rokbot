@@ -32,7 +32,9 @@ export const LOCAL_MODEL_IDENTITY_PROMPT_LINE = [
 ].join(' ');
 
 export const VOICE_CALL_DIRECTIVE = [
-  'Voice calls are enabled. During an active voice call turn, reply directly in concise spoken plain text (NO markdown formatting, NO raw URLs) so the Host reads it aloud.',
+  'Voice calls are enabled. During an active voice call turn, you act as a low-latency spoken frontdesk.',
+  'Reply directly in concise plain spoken text (NO markdown formatting, NO code fences, NO raw URLs) so the Host reads it aloud.',
+  'For any action/execution request (computer/desktop control, browser automation, file edits, shell/code execution, web research, or multi-step work), call DispatchToMainThread immediately instead of pretending to run it yourself; use CheckMainThreadStatus to inspect running work, CancelMainThreadTask to stop running work, and TransferVoiceCall when another specialist bot should take over.',
   'Do not duplicate your spoken answer in SendToUser; only call SendToUser during a voice call if something must appear visually on screen (such as a link or file).',
 ].join(' ');
 
@@ -197,10 +199,18 @@ export function modelIdentityDirective(
   const fallbacks = [...new Set((config.defaultRoute?.fallbacks ?? []).map((f) => labelForRoute(f.profileId)).filter(Boolean))];
   const botRoutes = [...new Set(Object.values(config.botRoutes ?? {}).map((r) => labelForRoute(r.profileId)).filter((l) => l && l !== primary))];
   const botOverride = botId && config.botRoutes?.[botId] ? labelForRoute(config.botRoutes[botId]!.profileId) : '';
-  const scenarioOverride =
-    scenario && config.scenarioRoutes?.[scenario]
-      ? labelForRoute(config.scenarioRoutes[scenario]!.profileId)
-      : '';
+  const validProfileIds = new Set((config.profiles ?? []).map((p) => p.id));
+  const resolvedScenarioRoute =
+    scenario === 'voiceCall'
+      ? (botId && config.botVoiceRoutes?.[botId]?.profileId && validProfileIds.has(config.botVoiceRoutes[botId]!.profileId)
+          ? config.botVoiceRoutes[botId]
+          : config.scenarioRoutes?.voiceCall?.profileId && validProfileIds.has(config.scenarioRoutes.voiceCall.profileId)
+            ? config.scenarioRoutes.voiceCall
+            : undefined)
+      : scenario && config.scenarioRoutes?.[scenario]?.profileId && validProfileIds.has(config.scenarioRoutes[scenario]!.profileId)
+        ? config.scenarioRoutes[scenario]
+        : undefined;
+  const scenarioOverride = resolvedScenarioRoute ? labelForRoute(resolvedScenarioRoute.profileId) : '';
 
   const lines = [`Model configuration for this RokBot deployment: the default chat model is ${primary}.`];
   if (botOverride && botOverride !== primary) {
@@ -979,8 +989,23 @@ export class PromptAssembler {
     const modelNote = modelIdentityDirective(modelCfg, speaker.id, params.scenario);
     if (modelNote) identityParts.push(modelNote);
     const inferFromActiveRouteProfile = (): boolean => {
+      const validProfileIds = new Set((modelCfg?.profiles ?? []).map((p) => p.id));
+      const voiceRoute =
+        params.scenario === 'voiceCall'
+          ? (modelCfg?.botVoiceRoutes?.[speaker.id]?.profileId &&
+            validProfileIds.has(modelCfg.botVoiceRoutes[speaker.id]!.profileId)
+              ? modelCfg.botVoiceRoutes[speaker.id]
+              : modelCfg?.scenarioRoutes?.voiceCall?.profileId &&
+                  validProfileIds.has(modelCfg.scenarioRoutes.voiceCall.profileId)
+                ? modelCfg.scenarioRoutes.voiceCall
+                : undefined)
+          : params.scenario &&
+              modelCfg?.scenarioRoutes?.[params.scenario]?.profileId &&
+              validProfileIds.has(modelCfg.scenarioRoutes[params.scenario]!.profileId)
+            ? modelCfg.scenarioRoutes[params.scenario]
+            : undefined;
       const route =
-        (params.scenario ? modelCfg?.scenarioRoutes?.[params.scenario] : undefined) ??
+        voiceRoute ??
         modelCfg?.botRoutes?.[speaker.id] ??
         modelCfg?.defaultRoute;
       if (!route?.profileId) return false;
@@ -1287,7 +1312,7 @@ export class PromptAssembler {
       `- When returning structured data (weather, calendar events, quotes/portfolios, X posts, receipts/shipments/tickets/reservations, places/flights/hotels, drafted messages, or interactive widgets), invoke \`render_card\` instead of printing raw JSON blocks into your text reply.`,
       `- When suggesting improvements or new procedural skills for this bot, call \`ProposeSkillUpdate\` so the user can inspect the diff and approve it.`,
       params.voiceCallMode
-        ? `- Mode: Live Voice Call (reply in concise spoken plain text, NO markdown or URLs; if another specialist bot should take over, call \`TransferVoiceCall\`).`
+        ? `- Mode: Live Voice Call frontdesk (reply in concise spoken plain text, NO markdown or URLs; use \`DispatchToMainThread\` for computer/browser/file/code/multi-step tasks, \`CheckMainThreadStatus\` for background status, \`CancelMainThreadTask\` to stop running tasks, and \`TransferVoiceCall\` to transfer to another specialist bot).`
         : params.isGroup
           ? `- Mode: Group Chat ("${conversation.name}", id: \`${conversation.id}\`). You are speaking as ${speaker.name} (\`${speaker.id}\`).`
           : `- Mode: Direct Message with ${speaker.name} (\`${speaker.id}\`)`,

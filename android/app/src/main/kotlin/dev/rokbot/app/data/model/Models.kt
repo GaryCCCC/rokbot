@@ -83,6 +83,14 @@ data class AccountUserInfo(
 )
 
 @Serializable
+data class TailcatClientSummary(
+    val enabled: Boolean = false,
+    val link: String? = null,
+    val state: String? = null,
+    val external: Boolean = false
+)
+
+@Serializable
 data class ConnectStatusResponse(
     val deviceId: String = "",
     val deviceName: String = "",
@@ -92,7 +100,8 @@ data class ConnectStatusResponse(
     val brand: String = "RokBot",
     val lastSeenAt: Long = 0L,
     val hostName: String? = null,
-    val user: AccountUserInfo? = null
+    val user: AccountUserInfo? = null,
+    val tailcat: TailcatClientSummary? = null
 )
 
 @Serializable
@@ -618,6 +627,7 @@ data class HostSettings(
     val playNotificationSound: Boolean = true,
     @Serializable(with = LenientBooleanSerializer::class)
     val streamingReplies: Boolean = false,
+    val osLocale: String? = null,
     val mainAgentId: String? = null
 )
 
@@ -1296,6 +1306,7 @@ data class ModelConfigPublic(
     val profiles: List<ModelProfileInfo> = emptyList(),
     val defaultRoute: RouteInfo? = null,
     val botRoutes: Map<String, RouteInfo> = emptyMap(),
+    val botVoiceRoutes: Map<String, RouteInfo> = emptyMap(),
     val scenarioRoutes: Map<String, RouteInfo> = emptyMap()
 )
 
@@ -1387,6 +1398,8 @@ data class ModelSummaryResponse(
     val revision: String = "0",
     val defaultRoute: RouteInfo? = null,
     val botRoutes: Map<String, RouteInfo> = emptyMap(),
+    val voiceCallRoute: RouteInfo? = null,
+    val botVoiceRoutes: Map<String, RouteInfo> = emptyMap(),
     val profiles: List<ModelSummaryProfile> = emptyList(),
     val canEditDefaultRoute: Boolean = false
 )
@@ -1397,6 +1410,14 @@ data class SetBotModelRouteResponse(
     val agentId: String = "",
     val applied: String = "immediate",
     val wasBusy: Boolean = false,
+    val route: RouteInfo? = null,
+    val revision: String = ""
+)
+
+@Serializable
+data class SetBotVoiceModelRouteResponse(
+    val ok: Boolean = true,
+    val agentId: String = "",
     val route: RouteInfo? = null,
     val revision: String = ""
 )
@@ -1654,6 +1675,7 @@ data class SavedAccountRecord(
     val deviceId: String = "",
     val clientDeviceId: String = "",
     val isTailcat: Boolean = false,
+    val tailcatLink: String = "",
     val updatedAtMs: Long = 0L,
     val avatarDataUrl: String? = null
 )

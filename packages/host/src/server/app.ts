@@ -420,6 +420,7 @@ export class HostServer {
       return turnReply?.preview ? turnReply.preview.replace(/\s+/g, ' ').slice(0, 240) : undefined;
     });
     this.voice = new VoiceGateway(this.db, this.bus, this.kernel, opts.fetchImpl);
+    this.kernel.setVoiceMainThreadNoticeHandler((notice) => this.voice.notifyMainThreadEvent(notice));
     this.kernel.tools.setHooks({
       transferVoiceCallFn: (p) => this.voice.transferCallForAgent(p),
     });
@@ -563,6 +564,8 @@ export class HostServer {
         }
       });
     });
+    this.httpServer.keepAliveTimeout = 65_000;
+    this.httpServer.headersTimeout = 70_000;
 
     this.httpServer.on('upgrade', (req, socket, head) => {
       let url: URL;
@@ -1100,6 +1103,7 @@ export class HostServer {
             secure: isHttpsRequest(req),
           });
         }
+        const tailcatSummary = this.tailcat.getClientSummary();
         sendJson(
           res,
           201,
@@ -1109,6 +1113,8 @@ export class HostServer {
             gatewayUrl: result.gatewayUrl,
             notificationUrl: result.notificationUrl,
             user: result.user,
+            ...(tailcatSummary.link ? { tailcatLink: tailcatSummary.link } : {}),
+            tailcat: tailcatSummary,
           },
           headers,
         );

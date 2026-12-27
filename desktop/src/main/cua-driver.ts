@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type {
   CuaActionLogEntry,
+  CuaActiveTaskSnapshot,
   CuaDisplayDescriptor,
   CuaDriverSnapshot,
   CuaPermissionsDescriptor,
@@ -516,8 +517,9 @@ export class CuaDriver {
   private enabled: boolean;
   private emergencyStopped = false;
   private runningCount = 0;
+  private taskSeq = 0;
   private updatedAtMs = Date.now();
-  private activeTask: CuaDriverSnapshot['activeTask'];
+  private readonly activeTasks = new Map<string, CuaActiveTaskSnapshot>();
   private readonly logs: CuaActionLogEntry[] = [];
   private activeAbortControllers = new Set<AbortController>();
   private readonly consumedHostApprovals = new Set<string>();
@@ -562,7 +564,7 @@ export class CuaDriver {
 
   async emergencyStop(reason = 'user-requested'): Promise<CuaDriverSnapshot> {
     this.emergencyStopped = true;
-    this.activeTask = undefined;
+    this.activeTasks.clear();
     this.abortInFlight();
     this.appendLog({
       id: `cua-${Date.now()}-stop`,
@@ -603,6 +605,10 @@ export class CuaDriver {
     return this.adapter.openPermissionSettings(kind);
   }
 
+  private getOrderedActiveTasks(): CuaActiveTaskSnapshot[] {
+    return [...this.activeTasks.values()].sort((a, b) => a.startedAtMs - b.startedAtMs);
+  }
+
   async getStatus(): Promise<CuaDriverSnapshot> {
     const [displays, permissions] = await Promise.all([
       this.getDisplays().catch(() => [DEFAULT_DISPLAY]),
@@ -614,11 +620,12 @@ export class CuaDriver {
         }),
       ),
     ]);
+    const ordered = this.getOrderedActiveTasks();
     return {
       pluginId: CUA_PLUGIN_ID,
       enabled: this.enabled,
       available: true,
-      running: this.runningCount > 0,
+      running: !this.emergencyStopped && this.runningCount > 0,
       emergencyStopped: this.emergencyStopped,
       platform: this.platform,
       machineId: this.machineId,
@@ -636,17 +643,30 @@ export class CuaDriver {
       displays,
       actionLogCount: this.logs.length,
       updatedAtMs: this.updatedAtMs,
-      ...(this.activeTask ? { activeTask: { ...this.activeTask } } : {}),
+      ...(ordered.length > 0
+        ? {
+            activeTask: { ...ordered[0]! },
+            activeTasks: ordered.map((t) => ({ ...t })),
+          }
+        : {}),
     };
   }
 
-  private emitActiveTask(next: CuaDriverSnapshot['activeTask']): void {
-    this.activeTask = next;
+  private emitStatusSnapshot(): void {
     this.updatedAtMs = Date.now();
     if (!this.onStatusChange) return;
     void this.getStatus()
       .then((snap) => this.onStatusChange?.(snap))
       .catch(() => undefined);
+  }
+
+  private setActiveTaskEntry(taskId: string, next: CuaActiveTaskSnapshot | undefined): void {
+    if (next) {
+      this.activeTasks.set(taskId, next);
+    } else {
+      this.activeTasks.delete(taskId);
+    }
+    this.emitStatusSnapshot();
   }
 
   listPluginDescriptor() {
@@ -671,7 +691,13 @@ export class CuaDriver {
   async executeCommand(
     toolOrAction: string,
     rawArgs: Record<string, unknown> = {},
-    execOpts?: { skipPermissionCheck?: boolean; allowHostApprovalToken?: boolean },
+    execOpts?: {
+      skipPermissionCheck?: boolean;
+      allowHostApprovalToken?: boolean;
+      agentId?: string;
+      conversationAgentId?: string;
+      silent?: boolean;
+    },
   ): Promise<Record<string, unknown>> {
     const action = normalizeActionName(toolOrAction);
     const startedAt = Date.now();
@@ -736,22 +762,42 @@ export class CuaDriver {
     }
 
     const controller = new AbortController();
-    this.activeAbortControllers.add(controller);
-    this.runningCount += 1;
+    const isSilent = execOpts?.silent === true;
     const isMetaRead = action === 'cua_displays' || action === 'cua_permissions';
-    if (!isMetaRead) {
-      this.emitActiveTask({
+    const trackTask = !isMetaRead && !isSilent;
+    const agentId =
+      typeof execOpts?.agentId === 'string' && execOpts.agentId.trim()
+        ? execOpts.agentId.trim()
+        : undefined;
+    const conversationAgentId =
+      typeof execOpts?.conversationAgentId === 'string' && execOpts.conversationAgentId.trim()
+        ? execOpts.conversationAgentId.trim()
+        : undefined;
+    const taskId = trackTask ? `task-${++this.taskSeq}` : undefined;
+    const taskCtx =
+      trackTask && taskId
+        ? { taskId, startedAtMs: startedAt, agentId, conversationAgentId }
+        : undefined;
+
+    if (!isSilent) {
+      this.activeAbortControllers.add(controller);
+    }
+    if (trackTask && taskId) {
+      this.runningCount += 1;
+      this.setActiveTaskEntry(taskId, {
         action,
         summary:
           typeof rawArgs.stepSummary === 'string' && rawArgs.stepSummary.trim()
             ? rawArgs.stepSummary.trim().slice(0, 120)
             : summarizeAction(action, rawArgs),
         startedAtMs: startedAt,
+        ...(agentId ? { agentId } : {}),
+        ...(conversationAgentId ? { conversationAgentId } : {}),
       });
     }
 
     try {
-      const result = await this.dispatchAction(action, rawArgs, controller.signal);
+      const result = await this.dispatchAction(action, rawArgs, controller.signal, taskCtx);
       const durationMs = Math.max(0, Date.now() - startedAt);
       this.appendLog({
         id: `cua-${startedAt}-${Math.random().toString(36).slice(2, 7)}`,
@@ -778,10 +824,12 @@ export class CuaDriver {
       this.updatedAtMs = Date.now();
       throw err;
     } finally {
-      this.runningCount = Math.max(0, this.runningCount - 1);
-      this.activeAbortControllers.delete(controller);
-      if (this.runningCount === 0 && !isMetaRead) {
-        this.emitActiveTask(undefined);
+      if (!isSilent) {
+        this.activeAbortControllers.delete(controller);
+      }
+      if (trackTask && taskId) {
+        this.runningCount = Math.max(0, this.runningCount - 1);
+        this.setActiveTaskEntry(taskId, undefined);
       }
     }
   }
@@ -846,6 +894,12 @@ export class CuaDriver {
     action: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
+    taskCtx?: {
+      taskId: string;
+      startedAtMs: number;
+      agentId?: string;
+      conversationAgentId?: string;
+    },
   ): Promise<Record<string, unknown>> {
     if (signal.aborted) {
       throw new Error('CUA action aborted');
@@ -1023,7 +1077,6 @@ export class CuaDriver {
         const captureAfter = args.captureAfter !== false;
         const finalFormat = args.format === 'jpeg' ? 'jpeg' : 'png';
         const finalQuality = Math.min(100, Math.max(10, Math.round(Number(args.quality ?? 85))));
-        const actStartedAt = Date.now();
         const stepResults: Array<{
           index: number;
           action: string;
@@ -1050,13 +1103,17 @@ export class CuaDriver {
               : typeof args.stepSummary === 'string' && args.stepSummary.trim()
                 ? args.stepSummary.trim()
                 : `${stepAction} (${i + 1}/${rawActions.length})`;
-          this.emitActiveTask({
-            action: 'cua_act',
-            summary: intent,
-            startedAtMs: actStartedAt,
-            stepIndex: i + 1,
-            totalSteps: rawActions.length,
-          });
+          if (taskCtx) {
+            this.setActiveTaskEntry(taskCtx.taskId, {
+              action: 'cua_act',
+              summary: intent,
+              startedAtMs: taskCtx.startedAtMs,
+              stepIndex: i + 1,
+              totalSteps: rawActions.length,
+              ...(taskCtx.agentId ? { agentId: taskCtx.agentId } : {}),
+              ...(taskCtx.conversationAgentId ? { conversationAgentId: taskCtx.conversationAgentId } : {}),
+            });
+          }
           const stepArgs: Record<string, unknown> = {
             ...step,
             coordinateSpace: step.coordinateSpace ?? args.coordinateSpace,
@@ -1403,7 +1460,6 @@ export class CuaDriver {
           typeof args.quality === 'number' && Number.isFinite(args.quality)
             ? Math.min(100, Math.max(10, Math.round(args.quality)))
             : 90;
-        const batchStartedAt = Date.now();
         const batchSummary =
           typeof args.stepSummary === 'string' && args.stepSummary.trim()
             ? args.stepSummary.trim().slice(0, 120)
@@ -1456,14 +1512,18 @@ export class CuaDriver {
               ? Math.min(5000, Math.max(0, Math.round(rawStep.delayMs)))
               : 0;
 
-          this.emitActiveTask({
-            action: 'cua_batch',
-            summary: `${batchSummary} · ${i + 1}/${rawSteps.length} ${summarizeAction(stepTool, stepArgs)}`,
-            startedAtMs: batchStartedAt,
-            stepIndex: i + 1,
-            totalSteps: rawSteps.length,
-            ...(lastPreviewDataUrl ? { previewDataUrl: lastPreviewDataUrl } : {}),
-          });
+          if (taskCtx) {
+            this.setActiveTaskEntry(taskCtx.taskId, {
+              action: 'cua_batch',
+              summary: `${batchSummary} · ${i + 1}/${rawSteps.length} ${summarizeAction(stepTool, stepArgs)}`,
+              startedAtMs: taskCtx.startedAtMs,
+              stepIndex: i + 1,
+              totalSteps: rawSteps.length,
+              ...(lastPreviewDataUrl ? { previewDataUrl: lastPreviewDataUrl } : {}),
+              ...(taskCtx.agentId ? { agentId: taskCtx.agentId } : {}),
+              ...(taskCtx.conversationAgentId ? { conversationAgentId: taskCtx.conversationAgentId } : {}),
+            });
+          }
 
           let beforeBase64: string | undefined;
           if (expectChange) {
@@ -1513,14 +1573,16 @@ export class CuaDriver {
           .captureScreen({ display, format: finalFormat, quality: finalQuality })
           .catch(() => null);
         const finalDataUrl = finalShot ? `data:${finalShot.mimeType};base64,${finalShot.base64}` : undefined;
-        if (finalDataUrl) {
-          this.emitActiveTask({
+        if (finalDataUrl && taskCtx) {
+          this.setActiveTaskEntry(taskCtx.taskId, {
             action: 'cua_batch',
             summary: batchSummary,
-            startedAtMs: batchStartedAt,
+            startedAtMs: taskCtx.startedAtMs,
             stepIndex: stepResults.length,
             totalSteps: rawSteps.length,
             previewDataUrl: finalDataUrl,
+            ...(taskCtx.agentId ? { agentId: taskCtx.agentId } : {}),
+            ...(taskCtx.conversationAgentId ? { conversationAgentId: taskCtx.conversationAgentId } : {}),
           });
         }
         return {
@@ -2615,8 +2677,19 @@ export class CuaHostRelay {
             ? (item.input as Record<string, unknown>)
             : item;
 
+      const agentId =
+        typeof item.agentId === 'string' && item.agentId.trim() ? item.agentId.trim() : undefined;
+      const conversationAgentId =
+        typeof item.conversationAgentId === 'string' && item.conversationAgentId.trim()
+          ? item.conversationAgentId.trim()
+          : undefined;
+
       try {
-        const output = await this.driver.executeCommand(action, args, { allowHostApprovalToken: true });
+        const output = await this.driver.executeCommand(action, args, {
+          allowHostApprovalToken: true,
+          ...(agentId ? { agentId } : {}),
+          ...(conversationAgentId ? { conversationAgentId } : {}),
+        });
         await this.hostBridge.request({
           method: 'POST',
           path: `/local/computers/${encodeURIComponent(this.machineId)}/cua/result`,

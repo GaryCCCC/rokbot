@@ -9,6 +9,7 @@ import {
   Info,
   KeyRound,
   Monitor,
+  MousePointer,
   Palette,
   PictureInPicture2,
   Radio,
@@ -37,6 +38,7 @@ import {
   ConnectorsSettingsPanel,
   DiagnosticsSettingsPanel,
   MigrateSettingsPanel,
+  NativeComputerControlSettingsPanel,
   ProactiveSettingsPanel,
   SuggestionsSettingsPanel,
   UpdatesAboutSettingsPanel,
@@ -165,9 +167,17 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'connectors',
         zh: '插件与连接器',
         en: 'Plugins & Connectors',
-        subZh: '管理插件市场、已安装扩展与 MCP / CUA 桌面操控能力',
-        subEn: 'Manage marketplace plugins, connected apps, and CUA driver',
+        subZh: '管理插件市场、已安装扩展与 MCP / OAuth 连接器',
+        subEn: 'Manage marketplace plugins, extensions, and MCP / OAuth connectors',
         icon: Blocks,
+      },
+      {
+        id: 'computer-control',
+        zh: '原生电脑控制',
+        en: 'Native Computer Control',
+        subZh: '配置桌面视觉与键鼠控制、系统权限、运行状态提示、显示器与本机急停',
+        subEn: 'Configure desktop vision & input control, OS permissions, running indicator, displays & emergency stop',
+        icon: MousePointer,
       },
       {
         id: 'coding-workbench',
@@ -230,7 +240,7 @@ function resolveNavItem(active: SettingsAnchor): NavGroupItem {
 }
 
 const MEMBER_HIDDEN_ALWAYS = new Set<SettingsAnchor>(['models', 'autoreview', 'migrate', 'diagnostics']);
-const MEMBER_HIDDEN_WEB_ONLY = new Set<SettingsAnchor>(['connectors', 'coding-workbench', 'computers']);
+const MEMBER_HIDDEN_WEB_ONLY = new Set<SettingsAnchor>(['connectors', 'computer-control', 'coding-workbench', 'computers']);
 
 function getVisibleNavGroups(
   isMember: boolean,
@@ -486,6 +496,7 @@ export const SettingsModal: React.FC = () => {
                 </div>
               )}
               {effectiveActive === 'connectors' && <ConnectorsSettingsPanel />}
+              {effectiveActive === 'computer-control' && <NativeComputerControlSettingsPanel />}
               {effectiveActive === 'coding-workbench' && <CodingWorkbenchView />}
               {effectiveActive === 'suggestions' && <SuggestionsSettingsPanel />}
               {effectiveActive === 'proactive' && <ProactiveSettingsPanel />}
