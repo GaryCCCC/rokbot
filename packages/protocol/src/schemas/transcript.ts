@@ -422,6 +422,7 @@ export const SendPromptRequestSchema = z.object({
   attachmentNames: z.array(z.string()).optional(),
   directAddressedAcceptance: z.boolean().optional(),
   replyTo: z.string().optional(),
+  clearDraft: z.boolean().optional(),
 });
 export type SendPromptRequest = z.infer<typeof SendPromptRequestSchema>;
 

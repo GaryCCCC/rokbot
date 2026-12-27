@@ -716,6 +716,7 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     expect(sentPayload?.prompt).not.toContain('这是主输入框里未发出去的旧草稿');
     expect(sentPayload?.attachmentPaths).toBeUndefined();
     expect(sentPayload?.replyTo).toBeUndefined();
+    expect(sentPayload?.clearDraft).toBe(false);
     expect(clearDraftSpy).not.toHaveBeenCalled();
     expect(onBeforeSend).toHaveBeenCalledTimes(1);
     expect(onSent).toHaveBeenCalledTimes(1);
@@ -774,13 +775,14 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     expect(sendPromptSpy.mock.calls[0]?.[0]).toMatchObject({
       agentId: agent.id,
       prompt: '仅发送选项文本',
+      clearDraft: false,
     });
     expect(sendPromptSpy.mock.calls[0]?.[0]?.replyTo).toBeUndefined();
     expect(sendPromptSpy.mock.calls[0]?.[0]?.attachmentPaths).toBeUndefined();
     expect(clearDraftSpy).not.toHaveBeenCalled();
     expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('服务端也要保留的旧草稿');
 
-    // 2. Failure with overrideText + clearDraft: false -> outbox entry must isolate replyTo (undefined, not draft.quote.entryId)
+    // 2. Failure with overrideText + clearDraft: false -> outbox entry must isolate replyTo (undefined) and preserve clearDraft: false on retry
     sendPromptSpy.mockRejectedValueOnce(new Error('network down'));
     vi.spyOn(api, 'promptAcceptanceStatus').mockRejectedValueOnce(new Error('404'));
 
@@ -796,10 +798,90 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
       prompt: '失败后进入 outbox 的独立消息',
       attachmentPaths: [],
       attachmentNames: [],
+      clearDraft: false,
     });
     expect(outboxItems[0]?.replyTo).toBeUndefined();
     expect(clearDraftSpy).not.toHaveBeenCalled();
     expect(useChatStore.getState().draftByAgent[agent.id]?.quote?.entryId).toBe('entry-quote-99');
+
+    // Retrying the outbox item also forwards clearDraft: false to api.sendPrompt
+    vi.spyOn(api, 'promptAcceptanceStatus').mockResolvedValueOnce({ accepted: false } as never);
+    sendPromptSpy.mockResolvedValueOnce({ ok: true, accepted: true } as never);
+    await useOutboxStore.getState().retryItem(outboxItems[0]!.id, true);
+    expect(sendPromptSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        agentId: agent.id,
+        prompt: '失败后进入 outbox 的独立消息',
+        clearDraft: false,
+      }),
+    );
+  });
+
+  it('forwards clearDraft: false through api.sendPrompt for options and explain follow-up direct sends, and omits it for rewrite direct send', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    useChatStore.getState().setDraftText(agent.id, '主输入框未发送旧草稿');
+
+    const sendPromptSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValue({ ok: true, accepted: true } as never);
+    const clearDraftSpy = vi.spyOn(api, 'clearAgentDraft').mockResolvedValue({ ok: true } as never);
+    const adviseSpy = vi.spyOn(api, 'advisePrompt');
+
+    render(<Composer agent={agent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // 1. Options direct-send -> api.sendPrompt receives clearDraft: false
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'options',
+        summary: '诊断',
+        options: [{ id: 'opt-1', label: '先对齐', prompt: '请先列出前提', rationale: '' }],
+      }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-stuck'));
+    await waitFor(() => expect(screen.getByTestId('advisor-option-send-opt-1')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-option-send-opt-1'));
+    await waitFor(() => expect(sendPromptSpy).toHaveBeenCalledTimes(1));
+    expect(sendPromptSpy.mock.calls[0]?.[0]).toMatchObject({
+      agentId: agent.id,
+      prompt: '请先列出前提',
+      clearDraft: false,
+    });
+    expect(clearDraftSpy).not.toHaveBeenCalled();
+
+    // 2. Explain follow-up direct-send -> api.sendPrompt receives clearDraft: false
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'explain',
+        summary: '结论',
+        suggestedFollowUp: '下一步先验哪条接口？',
+      }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-plain'));
+    await waitFor(() => expect(screen.getByTestId('advisor-followup-send-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-followup-send-btn'));
+    await waitFor(() => expect(sendPromptSpy).toHaveBeenCalledTimes(2));
+    expect(sendPromptSpy.mock.calls[1]?.[0]).toMatchObject({
+      agentId: agent.id,
+      prompt: '下一步先验哪条接口？',
+      clearDraft: false,
+    });
+    expect(clearDraftSpy).not.toHaveBeenCalled();
+
+    // 3. Rewrite direct-send -> clears main draft and omits clearDraft: false
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'rewrite',
+        summary: '已优化',
+        draft: '优化后的完整提示词',
+      }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-direct-send-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-direct-send-btn'));
+    await waitFor(() => expect(sendPromptSpy).toHaveBeenCalledTimes(3));
+    expect(sendPromptSpy.mock.calls[2]?.[0]?.prompt).toBe('优化后的完整提示词');
+    expect(sendPromptSpy.mock.calls[2]?.[0]?.clearDraft).toBeUndefined();
+    expect(clearDraftSpy).toHaveBeenCalledWith(agent.id);
   });
 
   it('closes open popup, aborts in-flight request, and clears undo banner when enhanced mode is disabled', async () => {

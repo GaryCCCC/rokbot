@@ -581,4 +581,92 @@ describe('enhanced suggestions route', () => {
     });
     expect(missingBody.status).toBe(400);
   });
+
+  it('preserves server draft (text and replyTo) on sendPrompt when clearDraft is false, and clears it when omitted', async () => {
+    const { server, token } = await host();
+    const agentId = 'main';
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    // 1. Store an unsent server draft with replyTo
+    const putDraft = await fetch(`${server.url}/local/agents/${agentId}/draft`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ text: '未发送的主输入框旧草稿', replyTo: 'msg-ref-1' }),
+    });
+    expect(putDraft.status).toBe(200);
+
+    // 2. sendPrompt with clearDraft: false MUST keep the stored draft (both text and replyTo)
+    const directSend = await fetch(`${server.url}/api/sendPrompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        agentId,
+        clientNonce: 'nonce-advisor-keep-draft',
+        prompt: '仅发送选项提示词',
+        clearDraft: false,
+      }),
+    });
+    expect(directSend.status).toBe(200);
+    await server.kernel.drainAgent(agentId);
+
+    const afterDirectGet = await fetch(`${server.url}/local/agents/${agentId}/draft`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(afterDirectGet.status).toBe(200);
+    expect(await afterDirectGet.json()).toMatchObject({
+      ok: true,
+      agentId,
+      text: '未发送的主输入框旧草稿',
+      replyTo: 'msg-ref-1',
+    });
+
+    const afterDirectRpc = await fetch(`${server.url}/api/getDraft`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId }),
+    });
+    expect(afterDirectRpc.status).toBe(200);
+    expect(await afterDirectRpc.json()).toMatchObject({
+      ok: true,
+      text: '未发送的主输入框旧草稿',
+      replyTo: 'msg-ref-1',
+    });
+
+    // 3. Invalid non-boolean clearDraft is rejected with 400
+    const badClearDraft = await fetch(`${server.url}/api/sendPrompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        agentId,
+        clientNonce: 'nonce-advisor-bad-flag',
+        prompt: 'invalid flag',
+        clearDraft: 'false',
+      }),
+    });
+    expect(badClearDraft.status).toBe(400);
+
+    // 4. Normal sendPrompt omitting clearDraft still auto-clears the stored draft
+    const normalSend = await fetch(`${server.url}/api/sendPrompt`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        agentId,
+        clientNonce: 'nonce-normal-clear-draft',
+        prompt: '普通主输入框发送',
+      }),
+    });
+    expect(normalSend.status).toBe(200);
+    await server.kernel.drainAgent(agentId);
+
+    const afterNormalGet = await fetch(`${server.url}/local/agents/${agentId}/draft`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(afterNormalGet.status).toBe(200);
+    expect(await afterNormalGet.json()).toMatchObject({
+      ok: true,
+      agentId,
+      text: '',
+      replyTo: null,
+    });
+  });
 });

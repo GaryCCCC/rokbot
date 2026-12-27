@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ScenarioKeySchema } from '../src/schemas/model-usage.js';
+import { SendPromptRequestSchema } from '../src/schemas/transcript.js';
 import {
   DEFAULT_ADVISOR_BUTTONS,
   DEFAULT_ADVISOR_CONFIG,
@@ -217,5 +218,30 @@ describe('prompt advisor seams', () => {
     expect(isAdvisorActionAllowed({ action: 'sendDraft', risk: 'high' }, DEFAULT_ADVISOR_CONFIG)).toBe(false);
     expect(isAdvisorActionAllowed({ action: 'sendDraft', risk: 'low' }, DEFAULT_ADVISOR_CONFIG)).toBe(true);
     expect(isAdvisorActionAllowed({ action: 'undo' }, DEFAULT_ADVISOR_CONFIG)).toBe(true);
+  });
+
+  it('accepts optional clearDraft boolean on SendPromptRequestSchema', () => {
+    const kept = SendPromptRequestSchema.parse({
+      agentId: 'main',
+      clientNonce: 'nonce-1',
+      prompt: '选项直发',
+      clearDraft: false,
+    });
+    expect(kept.clearDraft).toBe(false);
+
+    const defaulted = SendPromptRequestSchema.parse({
+      agentId: 'main',
+      clientNonce: 'nonce-2',
+      prompt: '普通发送',
+    });
+    expect(defaulted.clearDraft).toBeUndefined();
+
+    const invalid = SendPromptRequestSchema.safeParse({
+      agentId: 'main',
+      clientNonce: 'nonce-3',
+      prompt: 'bad',
+      clearDraft: 'false',
+    });
+    expect(invalid.success).toBe(false);
   });
 });

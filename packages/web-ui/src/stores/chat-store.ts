@@ -1726,6 +1726,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         prompt,
         ...(attachmentPaths.length > 0 ? { attachmentPaths, attachmentNames } : {}),
         ...(replyTo ? { replyTo } : {}),
+        ...(!shouldClearDraft ? { clearDraft: false } : {}),
       });
       if (shouldClearDraft && typeof api.clearAgentDraft === 'function') {
         void api.clearAgentDraft(agentId).catch(() => undefined);
@@ -1768,6 +1769,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         attachmentPaths,
         attachmentNames,
         replyTo,
+        ...(!shouldClearDraft ? { clearDraft: false } : {}),
         lastError: errMsg,
         permanentError: permanent,
       });
