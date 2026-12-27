@@ -193,6 +193,7 @@ export interface LocalDeps {
   rpc: RpcRouter;
   push?: PushDispatcher;
   fetchImpl?: FetchLike;
+  advisorTimeoutMs?: number;
 }
 
 const DEFAULT_SUGGESTIONS_SETTINGS = {
@@ -1340,17 +1341,18 @@ export async function handleLocalRoute(
     const abort = new AbortController();
     let timedOut = false;
     let clientAborted = false;
+    const timeoutMs = deps.advisorTimeoutMs ?? 25_000;
     const timeout = setTimeout(() => {
       timedOut = true;
       abort.abort();
-    }, 25_000);
+    }, timeoutMs);
     const onClose = () => {
       if (!res.writableEnded) {
         clientAborted = true;
         abort.abort();
       }
     };
-    req.once('close', onClose);
+    res.once('close', onClose);
     const signal = abort.signal;
     let raw = '';
     try {
@@ -1372,10 +1374,13 @@ export async function handleLocalRoute(
       throw error;
     } finally {
       clearTimeout(timeout);
-      req.off('close', onClose);
+      res.off('close', onClose);
     }
 
     if (clientAborted || res.writableEnded) return true;
+    if (timedOut) {
+      throw new HttpError(504, '参谋生成超时（25s），请重试');
+    }
 
     const cleanedRaw = stripThinkTagBlocks(raw).trim();
     const result: AdvisorResultView = cleanedRaw

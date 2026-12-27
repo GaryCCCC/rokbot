@@ -591,8 +591,14 @@ export function stripBareMarkdownForRewrite(text: string): string {
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')
     .replace(/\*\*([^*\n]+)\*\*/g, '$1')
-    .replace(/(^|[\s(（【「])__([^_\n]+)__(?=[\s.,!?;:，。！？；：)）】」]|$)/g, '$1$2')
-    .replace(/(^|[\s(（【「])\*([^*\n]+)\*(?=[\s.,!?;:，。！？；：)）】」]|$)/g, '$1$2')
+    .replace(
+      /(^|[\s(（【「])__(\S(?:[^_\n]*?\S)?)__(?=[\s.,!?;:，。！？；：)）】」]|$)/g,
+      (full, prefix: string, inner: string) => {
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)) return full;
+        return `${prefix}${inner}`;
+      },
+    )
+    .replace(/(^|[\s(（【「])\*(\S(?:[^*\n]*?\S)?)\*(?=[\s.,!?;:，。！？；：)）】」]|$)/g, '$1$2')
     .replace(/~~([^~\n]+)~~/g, '$1')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1 ($2)');
 

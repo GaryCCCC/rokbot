@@ -65,13 +65,16 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
   onApplyDraft,
   onCopyText,
 }) => {
-  const [editableDraft, setEditableDraft] = useState(result?.draft ?? '');
+  const [draftOverride, setDraftOverride] = useState<{
+    result: AdvisorResultView | null;
+    value: string;
+  }>({ result: null, value: '' });
+  const editableDraft = draftOverride.result === result ? draftOverride.value : (result?.draft ?? '');
   const [diffExpanded, setDiffExpanded] = useState(false);
   const [pendingConflict, setPendingConflict] = useState<{ text: string } | null>(null);
   const [refusalNotice, setRefusalNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    setEditableDraft(result?.draft ?? '');
     setDiffExpanded(false);
     setPendingConflict(null);
     setRefusalNotice(null);
@@ -79,13 +82,13 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         e.stopPropagation();
         onClose();
       }
     };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => document.removeEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keydown', onKeyDown, false);
+    return () => document.removeEventListener('keydown', onKeyDown, false);
   }, [onClose]);
 
   const isAgentMismatch = currentAgentId !== binding.agentId;
@@ -159,8 +162,62 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
         </button>
       </div>
 
+      {/* Pinned draftHash conflict guard (always visible regardless of scroll position) */}
+      {pendingConflict && (
+        <div className="shrink-0 px-3.5 pt-2.5 bg-[var(--rok-bg-card)]">
+          <div
+            data-testid="advisor-draft-conflict"
+            className="rounded-[12px] border border-amber-500/40 bg-amber-500/10 p-3 space-y-2"
+          >
+            <div className="flex items-start gap-2 text-[12.5px] font-medium text-amber-800 dark:text-amber-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>等待期间草稿已变更，是否覆盖当前草稿？</span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                data-testid="advisor-conflict-overwrite"
+                onClick={() => {
+                  const text = pendingConflict.text;
+                  setPendingConflict(null);
+                  if (guardAgentMatch()) {
+                    onApplyDraft(text, 'replace');
+                  }
+                }}
+                className="h-7 px-3 rounded-full bg-amber-600 text-white text-[12px] font-medium cursor-pointer hover:bg-amber-700 transition"
+              >
+                覆盖
+              </button>
+              <button
+                type="button"
+                data-testid="advisor-conflict-copy"
+                onClick={() => {
+                  onCopyText(pendingConflict.text);
+                  setPendingConflict(null);
+                }}
+                className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition"
+              >
+                <Copy className="w-3 h-3" />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                data-testid="advisor-conflict-cancel"
+                onClick={() => setPendingConflict(null)}
+                className="h-7 px-3 rounded-full border border-[var(--rok-border)] text-[12px] font-medium cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 text-[13px]">
+      <div
+        data-testid="advisor-popup-body"
+        className="flex-1 min-h-0 overflow-y-auto px-3.5 py-3 space-y-3 text-[13px]"
+      >
         {/* Agent switch warning */}
         {(isAgentMismatch || refusalNotice) && (
           <div
@@ -211,8 +268,11 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
               <button
                 type="button"
                 data-testid="advisor-retry-btn"
-                onClick={onRetry}
-                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer transition hover:opacity-90"
+                disabled={isAgentMismatch}
+                onClick={() => {
+                  if (!isAgentMismatch) onRetry();
+                }}
+                className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer transition hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <RefreshCw className="w-3 h-3" />
                 <span>重试</span>
@@ -241,55 +301,6 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
           </div>
         )}
 
-        {/* DraftHash conflict guard prompt */}
-        {pendingConflict && (
-          <div
-            data-testid="advisor-draft-conflict"
-            className="rounded-[12px] border border-amber-500/40 bg-amber-500/10 p-3 space-y-2"
-          >
-            <div className="flex items-start gap-2 text-[12.5px] font-medium text-amber-800 dark:text-amber-200">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>等待期间草稿已变更，是否覆盖当前草稿？</span>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                data-testid="advisor-conflict-overwrite"
-                onClick={() => {
-                  const text = pendingConflict.text;
-                  setPendingConflict(null);
-                  if (guardAgentMatch()) {
-                    onApplyDraft(text, 'replace');
-                  }
-                }}
-                className="h-7 px-3 rounded-full bg-amber-600 text-white text-[12px] font-medium cursor-pointer hover:bg-amber-700 transition"
-              >
-                覆盖
-              </button>
-              <button
-                type="button"
-                data-testid="advisor-conflict-copy"
-                onClick={() => {
-                  onCopyText(pendingConflict.text);
-                  setPendingConflict(null);
-                }}
-                className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition"
-              >
-                <Copy className="w-3 h-3" />
-                <span>复制</span>
-              </button>
-              <button
-                type="button"
-                data-testid="advisor-conflict-cancel"
-                onClick={() => setPendingConflict(null)}
-                className="h-7 px-3 rounded-full border border-[var(--rok-border)] text-[12px] font-medium cursor-pointer hover:bg-[var(--rok-bg-surface-2)] transition"
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* Template 1: rewrite */}
         {!loading && !error && result && !result.noHistory && template === 'rewrite' && (
           <div data-testid="advisor-template-rewrite" className="space-y-2.5">
@@ -299,7 +310,7 @@ export const PromptAdvisorPopup: React.FC<PromptAdvisorPopupProps> = ({
             <textarea
               data-testid="advisor-rewrite-textarea"
               value={editableDraft}
-              onChange={(e) => setEditableDraft(e.target.value)}
+              onChange={(e) => setDraftOverride({ result, value: e.target.value })}
               rows={5}
               className="w-full rounded-[12px] border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] px-3 py-2 text-[13px] leading-relaxed text-[var(--rok-text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--rok-blue-accent)]/35 resize-y"
             />

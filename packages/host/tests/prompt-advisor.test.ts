@@ -1,16 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildAdvisorPrompt } from '@rokbot/protocol';
 import { createHostServer, type HostServer } from '../src/server/app.js';
 
 const active: Array<{ server: HostServer; dir: string }> = [];
-afterEach(async () => { while (active.length) { const item = active.pop()!; await item.server.stop(); fs.rmSync(item.dir, { recursive: true, force: true }); } });
+afterEach(async () => {
+  vi.restoreAllMocks();
+  while (active.length) { const item = active.pop()!; await item.server.stop(); fs.rmSync(item.dir, { recursive: true, force: true }); }
+});
 
-async function host() {
+async function host(extraOpts: { advisorTimeoutMs?: number } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-advisor-'));
-  const server = createHostServer({ dataDir: dir, port: 0, forceDemoLlm: true });
+  const server = createHostServer({ dataDir: dir, port: 0, forceDemoLlm: true, ...extraOpts });
   const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'admin-password-1' });
   await server.start(false);
   const login = server.auth.login({ deviceName: 'test', platform: 'web', username: 'admin', password: 'admin-password-1' }, server.url);
@@ -276,6 +279,115 @@ describe('enhanced suggestions route', () => {
       body: JSON.stringify({ agentId: 'main', strategyId: 'stuck', draft: 'hello' }),
     });
     expect(denied.status).toBe(404);
+  });
+
+  it('returns HTTP 504 (never 200 demo fallback) when a real SSE provider yields cancelled and returns normally on timeout, with zero transcript writes', async () => {
+    const { server, token } = await host({ advisorTimeoutMs: 80 });
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
+    });
+
+    vi.spyOn(server.router, 'isDemoForced').mockReturnValue(false);
+    vi.spyOn(server.router, 'hasRealConfiguredKey').mockReturnValue(true);
+    vi.spyOn(server.router, 'streamWithFallback').mockImplementation(async function* (_agentId, params) {
+      await new Promise<void>((resolve) => {
+        if (params.signal?.aborted) return resolve();
+        params.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      // Mirrors sse-lines.ts: yields cancelled stopReason and returns normally without throwing
+      yield {
+        event: { type: 'done', stopReason: 'cancelled' } as never,
+        provider: 'test',
+        model: 'test-model',
+        profileId: 'test-profile',
+      };
+    });
+
+    const before = Number(
+      (server.db.db.prepare('SELECT COUNT(*) AS n FROM transcript_entries').get() as { n: number }).n,
+    );
+    const res = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'polish', draft: '帮我打磨这段草稿' }),
+    });
+    const after = Number(
+      (server.db.db.prepare('SELECT COUNT(*) AS n FROM transcript_entries').get() as { n: number }).n,
+    );
+    expect(res.status).toBe(504);
+    expect(after).toBe(before);
+  });
+
+  it('aborts the upstream streamWithFallback signal when the client disconnects after sending the request body', async () => {
+    const { server, token } = await host({ advisorTimeoutMs: 10_000 });
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
+    });
+
+    vi.spyOn(server.router, 'isDemoForced').mockReturnValue(false);
+    vi.spyOn(server.router, 'hasRealConfiguredKey').mockReturnValue(true);
+
+    let upstreamSignal: AbortSignal | undefined;
+    let streamStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      streamStarted = resolve;
+    });
+    let upstreamAborted!: () => void;
+    const abortedPromise = new Promise<void>((resolve) => {
+      upstreamAborted = resolve;
+    });
+
+    vi.spyOn(server.router, 'streamWithFallback').mockImplementation(async function* (_agentId, params) {
+      upstreamSignal = params.signal;
+      streamStarted();
+      await new Promise<void>((resolve) => {
+        if (params.signal?.aborted) {
+          upstreamAborted();
+          return resolve();
+        }
+        params.signal?.addEventListener(
+          'abort',
+          () => {
+            upstreamAborted();
+            resolve();
+          },
+          { once: true },
+        );
+      });
+      yield {
+        event: { type: 'done', stopReason: 'cancelled' } as never,
+        provider: 'test',
+        model: 'test-model',
+        profileId: 'test-profile',
+      };
+    });
+
+    const clientAc = new AbortController();
+    const fetchPromise = fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'polish', draft: '断开测试' }),
+      signal: clientAc.signal,
+    }).catch(() => undefined);
+
+    await startedPromise;
+    expect(upstreamSignal?.aborted).toBe(false);
+
+    clientAc.abort();
+    await Promise.race([
+      abortedPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('upstream signal was not aborted on client disconnect')), 2000),
+      ),
+    ]);
+    await fetchPromise;
+    expect(upstreamSignal?.aborted).toBe(true);
   });
 
   it('returns Chinese presets and migrates quick phrases into shortcut buttons without data loss', async () => {

@@ -149,6 +149,7 @@ export interface HostServerOptions {
   maxDevices?: number;
   pairRateLimit?: number;
   fetchImpl?: FetchLike;
+  advisorTimeoutMs?: number;
   boxMode?: BoxMode;
   boxExecUrl?: string;
   boxWindowUrl?: string;
@@ -236,6 +237,7 @@ export class HostServer {
   private readonly requestedPort: number;
   private readonly webDistDir: string;
   private readonly fetchImpl?: FetchLike;
+  private readonly advisorTimeoutMs?: number;
   private readonly rateLimiter = new RateLimiter();
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private recoveryTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -247,6 +249,7 @@ export class HostServer {
     this.requestedPort = opts.port ?? 18990;
     this.recoveryResumeDelayMs = opts.recoveryResumeDelayMs ?? 1500;
     this.fetchImpl = opts.fetchImpl;
+    this.advisorTimeoutMs = opts.advisorTimeoutMs;
     this.webDistDir = path.resolve(
       opts.webDistDir ?? process.env.ROKBOT_WEB_DIST ?? path.join(PACKAGE_ROOT, '../web-ui/dist'),
     );
@@ -2069,6 +2072,7 @@ export class HostServer {
             rpc: this.rpc,
             push: this.push,
             fetchImpl: this.fetchImpl,
+            advisorTimeoutMs: this.advisorTimeoutMs,
           },
           publicOrigin,
         );

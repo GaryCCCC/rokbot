@@ -391,4 +391,146 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     expect(screen.queryByTestId('advisor-popup')).toBeNull();
     expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('绝不能丢失的草稿');
   });
+
+  it('invalidates undo banner on any non-undo draft edit (typing or shortcut append)', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    useChatStore.getState().setDraftText(agent.id, '原始草稿');
+
+    vi.spyOn(api, 'advisePrompt').mockResolvedValue(
+      makeBaseResult({
+        template: 'rewrite',
+        summary: '打磨完成',
+        draft: '改写后的草稿',
+      }),
+    );
+
+    render(<Composer agent={agent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // Replace draft -> undo banner appears
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-replace-draft-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
+    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
+
+    // User manually edits draft -> undo banner disappears automatically
+    const composerInput = screen.getByRole('textbox') as HTMLTextAreaElement;
+    fireEvent.change(composerInput, { target: { value: '改写后的草稿 + 手动补充' } });
+    await waitFor(() => expect(screen.queryByTestId('advisor-undo-banner')).toBeNull());
+
+    // Replace again, then click a shortcut to append -> undo banner also disappears automatically
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-replace-draft-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
+    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('shortcut-btn-shortcut-real-evidence'));
+    await waitFor(() => expect(screen.queryByTestId('advisor-undo-banner')).toBeNull());
+  });
+
+  it('clears undo banner when switching bot and keeps it cleared after switching back', async () => {
+    const botA = makeAgent('bot-a', 'BotA');
+    const botB = makeAgent('bot-b', 'BotB');
+    useRosterStore.setState({ agents: [botA, botB], selectedAgentId: botA.id });
+    useChatStore.getState().setDraftText(botA.id, 'Bot A 原稿');
+
+    vi.spyOn(api, 'advisePrompt').mockResolvedValue(
+      makeBaseResult({
+        template: 'rewrite',
+        summary: '打磨完成',
+        draft: 'Bot A 改写稿',
+      }),
+    );
+
+    const { rerender } = render(<Composer agent={botA} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-replace-draft-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
+    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
+
+    // Switch to Bot B -> undo banner cleared
+    rerender(<Composer agent={botB} />);
+    await waitFor(() => expect(screen.queryByTestId('advisor-undo-banner')).toBeNull());
+
+    // Switch back to Bot A -> stale undo banner must NOT reappear
+    rerender(<Composer agent={botA} />);
+    expect(screen.queryByTestId('advisor-undo-banner')).toBeNull();
+  });
+
+  it('closes only the topmost layer on Esc when both toolbar menu and advisor popup are open', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+
+    vi.spyOn(api, 'advisePrompt').mockResolvedValue(
+      makeBaseResult({
+        template: 'options',
+        summary: '诊断结果',
+        options: [{ id: 'opt-a', label: '选项 A', prompt: '追问 A', rationale: '' }],
+      }),
+    );
+
+    render(<Composer agent={agent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // Open advisor popup
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-stuck'));
+    await waitFor(() => expect(screen.getByTestId('advisor-popup')).toBeInTheDocument());
+
+    // Also open toolbar shortcut menu (topmost layer)
+    fireEvent.click(screen.getByTestId('shortcut-menu-btn'));
+    expect(screen.getByTestId('shortcut-menu')).toBeInTheDocument();
+
+    // First Esc closes ONLY the toolbar menu, leaving the advisor popup open
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('shortcut-menu')).toBeNull();
+    expect(screen.getByTestId('advisor-popup')).toBeInTheDocument();
+
+    // Second Esc closes the advisor popup
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('advisor-popup')).toBeNull();
+  });
+
+  it('pins conflict prompt outside scrollable body and disables Retry when switched to another bot', async () => {
+    const botA = makeAgent('bot-a', 'BotA');
+    const botB = makeAgent('bot-b', 'BotB');
+    useRosterStore.setState({ agents: [botA, botB], selectedAgentId: botA.id });
+    useChatStore.getState().setDraftText(botA.id, '原始草稿');
+
+    const adviseSpy = vi.spyOn(api, 'advisePrompt').mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'options',
+        summary: '诊断',
+        options: [{ id: 'opt-a', label: '选项 A', prompt: '替换为选项 A', rationale: '' }],
+      }),
+    );
+
+    const { rerender } = render(<Composer agent={botA} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // Trigger conflict in options template and verify conflict banner is pinned outside scrollable body
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-stuck'));
+    await waitFor(() => expect(screen.getByTestId('advisor-option-replace-opt-a')).toBeInTheDocument());
+    act(() => {
+      useChatStore.getState().setDraftText(botA.id, '刚编辑过的草稿');
+    });
+    fireEvent.click(screen.getByTestId('advisor-option-replace-opt-a'));
+    const conflict = screen.getByTestId('advisor-draft-conflict');
+    const body = screen.getByTestId('advisor-popup-body');
+    expect(body.contains(conflict)).toBe(false);
+
+    // Close and trigger an error on Bot A, then switch to Bot B -> Retry must be disabled
+    fireEvent.click(screen.getByTestId('advisor-close-btn'));
+    adviseSpy.mockRejectedValueOnce(new Error('参谋生成超时（25s），请重试'));
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-retry-btn')).toBeInTheDocument());
+
+    rerender(<Composer agent={botB} />);
+    const retryBtn = screen.getByTestId('advisor-retry-btn');
+    expect(retryBtn).toBeDisabled();
+    fireEvent.click(retryBtn);
+    expect(adviseSpy).toHaveBeenCalledTimes(2);
+  });
 });

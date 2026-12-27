@@ -524,6 +524,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [advisorUndoSnapshot, setAdvisorUndoSnapshot] = useState<{
     agentId: string;
     previousDraft: string;
+    replacedDraft: string;
   } | null>(null);
   const advisorAbortRef = useRef<AbortController | null>(null);
   const advisorReqSeqRef = useRef(0);
@@ -594,6 +595,14 @@ export const Composer: React.FC<ComposerProps> = ({
       advisorAbortRef.current?.abort();
     };
   }, []);
+
+  // Automatically invalidate undo snapshot on ANY non-undo draft edit or agent switch
+  useEffect(() => {
+    if (!advisorUndoSnapshot) return;
+    if (advisorUndoSnapshot.agentId !== agent.id || draft.text !== advisorUndoSnapshot.replacedDraft) {
+      setAdvisorUndoSnapshot(null);
+    }
+  }, [agent.id, draft.text, advisorUndoSnapshot]);
 
   const closeAdvisorPopup = useCallback(() => {
     advisorReqSeqRef.current += 1;
@@ -680,7 +689,13 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       const currentDraft = useChatStore.getState().draftByAgent[agent.id]?.text ?? draft.text;
       if (mode === 'replace') {
-        setAdvisorUndoSnapshot({ agentId: agent.id, previousDraft: currentDraft });
+        setAdvisorUndoSnapshot({
+          agentId: agent.id,
+          previousDraft: currentDraft,
+          replacedDraft: nextDraft,
+        });
+      } else {
+        setAdvisorUndoSnapshot(null);
       }
       setDraftText(agent.id, nextDraft);
       closeAdvisorPopup();

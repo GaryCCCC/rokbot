@@ -129,6 +129,17 @@ describe('prompt advisor seams', () => {
     expect(stripped).toContain('packages/*/dist/*.js');
     expect(stripped).toContain('```bash\nrg -n "foo" packages/host\n```');
 
+    // Exempt bare dunder identifiers (__init__) and spaced math expressions (a * b * c) while stripping real emphasis
+    const edgeRaw = '检查 __init__ 与 __main__，计算 a * b * c，以及 __重点说明__ 和 *斜体*。';
+    const edgeStripped = stripBareMarkdownForRewrite(edgeRaw);
+    expect(edgeStripped).toContain('__init__');
+    expect(edgeStripped).toContain('__main__');
+    expect(edgeStripped).toContain('a * b * c');
+    expect(edgeStripped).toContain('重点说明');
+    expect(edgeStripped).not.toContain('__重点说明__');
+    expect(edgeStripped).toContain('斜体');
+    expect(edgeStripped).not.toContain('*斜体*');
+
     const parsed = parseAdvisorResult(
       '```json\n' + JSON.stringify({ draft: raw, summary: '已打磨', changes: ['补全目标'] }) + '\n```',
       'rewrite',
