@@ -8,6 +8,7 @@ import {
 } from '@rokbot/protocol';
 import { Composer } from '@/components/chat/Composer';
 import { useChatStore } from '@/stores/chat-store';
+import { useOutboxStore } from '@/stores/outbox-store';
 import { useRosterStore } from '@/stores/roster-store';
 import { useSessionStore } from '@/stores/session-store';
 import { useUiStore } from '@/stores/ui-store';
@@ -654,5 +655,222 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     fireEvent.click(screen.getByTestId('shortcut-btn-shortcut-real-evidence'));
     await waitFor(() => expect(screen.queryByText('一下日志')).toBeNull());
     await waitFor(() => expect(textarea.style.height).toBe('120px'));
+  });
+
+  it('sends only shortcut text in send mode while preserving main draft, staged attachments, and quote, and resetting ghost/undo state', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    vi.spyOn(api, 'getSuggestionsSettings').mockResolvedValue({
+      enabled: true,
+      aiEnabled: true,
+      completionEnabled: true,
+      learningEnabled: true,
+      localCompletionEnabled: true,
+      quickPhrases: [],
+      ...DEFAULT_ADVISOR_CONFIG,
+      advisorEnhancedEnabled: true,
+      shortcutClickMode: 'send',
+      updatedAt: null,
+    });
+    vi.spyOn(api, 'advisePrompt').mockResolvedValue(
+      makeBaseResult({
+        template: 'rewrite',
+        summary: '已优化',
+        draft: '这是主输入框里未发出去的旧草稿',
+      }),
+    );
+    const sendPromptSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValue({ ok: true, accepted: true } as never);
+    const clearDraftSpy = vi.spyOn(api, 'clearAgentDraft').mockResolvedValue({ ok: true } as never);
+    const onBeforeSend = vi.fn();
+    const onSent = vi.fn();
+
+    useChatStore.getState().setDraftText(agent.id, '原始草稿');
+    useChatStore.getState().addDraftAttachment(agent.id, {
+      id: 'att-ready-1',
+      name: 'notes.md',
+      mimeType: 'text/markdown',
+      size: 256,
+      status: 'ready',
+      committedPath: '/tmp/notes.md',
+    });
+    useChatStore.getState().setQuote(agent.id, {
+      entryId: 'entry-quote-1',
+      excerpt: '被引用的历史消息',
+    });
+
+    render(<Composer agent={agent} onBeforeSend={onBeforeSend} onSent={onSent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // Create an active undo banner first so we verify shortcut send clears it
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-replace-draft-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
+    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
+
+    // Click shortcut "给依据" in click-to-send mode
+    fireEvent.click(screen.getByTestId('shortcut-btn-shortcut-real-evidence'));
+
+    await waitFor(() => expect(sendPromptSpy).toHaveBeenCalledTimes(1));
+    const sentPayload = sendPromptSpy.mock.calls[0]?.[0];
+    expect(sentPayload?.prompt).toContain('交付前请对真实产物跑验证');
+    expect(sentPayload?.prompt).not.toContain('这是主输入框里未发出去的旧草稿');
+    expect(sentPayload?.attachmentPaths).toBeUndefined();
+    expect(sentPayload?.replyTo).toBeUndefined();
+    expect(clearDraftSpy).not.toHaveBeenCalled();
+    expect(onBeforeSend).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledTimes(1);
+
+    // Undo banner is cleared, while main draft, staged attachment, and quote remain intact
+    expect(screen.queryByTestId('advisor-undo-banner')).toBeNull();
+    const preservedDraft = useChatStore.getState().draftByAgent[agent.id];
+    expect(preservedDraft?.text).toBe('这是主输入框里未发出去的旧草稿');
+    expect(preservedDraft?.attachments).toHaveLength(1);
+    expect(preservedDraft?.attachments[0]?.id).toBe('att-ready-1');
+    expect(preservedDraft?.quote?.entryId).toBe('entry-quote-1');
+
+    // Guard: when an attachment is uploading, shortcut send does not fire and does not touch draft
+    act(() => {
+      useChatStore.getState().addDraftAttachment(agent.id, {
+        id: 'att-up-1',
+        name: 'uploading.png',
+        mimeType: 'image/png',
+        size: 512,
+        status: 'uploading',
+      });
+    });
+    fireEvent.click(screen.getByTestId('shortcut-btn-shortcut-grill-me'));
+    expect(sendPromptSpy).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('这是主输入框里未发出去的旧草稿');
+  });
+
+  it('keeps server draft intact when clearDraft is false and isolates outbox replyTo on send failure', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    useOutboxStore.setState({ items: [] });
+
+    useChatStore.getState().setDraftText(agent.id, '服务端也要保留的旧草稿');
+    useChatStore.getState().addDraftAttachment(agent.id, {
+      id: 'att-r1',
+      name: 'report.txt',
+      mimeType: 'text/plain',
+      size: 64,
+      status: 'ready',
+      committedPath: '/tmp/report.txt',
+    });
+    useChatStore.getState().setQuote(agent.id, {
+      entryId: 'entry-quote-99',
+      excerpt: '主输入框引用',
+    });
+
+    const sendPromptSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValueOnce({ ok: true, accepted: true } as never);
+    const clearDraftSpy = vi.spyOn(api, 'clearAgentDraft').mockResolvedValue({ ok: true } as never);
+
+    // 1. Success with clearDraft: false -> api.clearAgentDraft MUST NOT be called
+    await useChatStore.getState().sendMessage(agent.id, {
+      overrideText: '仅发送选项文本',
+      clearDraft: false,
+    });
+    expect(sendPromptSpy).toHaveBeenCalledTimes(1);
+    expect(sendPromptSpy.mock.calls[0]?.[0]).toMatchObject({
+      agentId: agent.id,
+      prompt: '仅发送选项文本',
+    });
+    expect(sendPromptSpy.mock.calls[0]?.[0]?.replyTo).toBeUndefined();
+    expect(sendPromptSpy.mock.calls[0]?.[0]?.attachmentPaths).toBeUndefined();
+    expect(clearDraftSpy).not.toHaveBeenCalled();
+    expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('服务端也要保留的旧草稿');
+
+    // 2. Failure with overrideText + clearDraft: false -> outbox entry must isolate replyTo (undefined, not draft.quote.entryId)
+    sendPromptSpy.mockRejectedValueOnce(new Error('network down'));
+    vi.spyOn(api, 'promptAcceptanceStatus').mockRejectedValueOnce(new Error('404'));
+
+    await useChatStore.getState().sendMessage(agent.id, {
+      overrideText: '失败后进入 outbox 的独立消息',
+      clearDraft: false,
+    });
+
+    const outboxItems = useOutboxStore.getState().items;
+    expect(outboxItems).toHaveLength(1);
+    expect(outboxItems[0]).toMatchObject({
+      agentId: agent.id,
+      prompt: '失败后进入 outbox 的独立消息',
+      attachmentPaths: [],
+      attachmentNames: [],
+    });
+    expect(outboxItems[0]?.replyTo).toBeUndefined();
+    expect(clearDraftSpy).not.toHaveBeenCalled();
+    expect(useChatStore.getState().draftByAgent[agent.id]?.quote?.entryId).toBe('entry-quote-99');
+  });
+
+  it('closes open popup, aborts in-flight request, and clears undo banner when enhanced mode is disabled', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    useChatStore.getState().setDraftText(agent.id, '原始草稿');
+
+    let capturedSignal: AbortSignal | undefined;
+    const adviseSpy = vi.spyOn(api, 'advisePrompt').mockImplementationOnce((_body, signal) => {
+      capturedSignal = signal;
+      return new Promise(() => undefined);
+    });
+
+    render(<Composer agent={agent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // 1. Open popup with in-flight request, then disable enhanced mode via settings event
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-popup')).toBeInTheDocument());
+    expect(capturedSignal?.aborted).toBe(false);
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:advisor-settings-updated', {
+          detail: { ...DEFAULT_ADVISOR_CONFIG, advisorEnhancedEnabled: false },
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('advisor-popup')).toBeNull();
+      expect(screen.queryByTestId('advisor-toolbar')).toBeNull();
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // 2. Re-enable enhanced mode, produce an undo banner, then disable enhanced mode -> undo banner cleared
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:advisor-settings-updated', {
+          detail: { ...DEFAULT_ADVISOR_CONFIG, advisorEnhancedEnabled: true },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({ template: 'rewrite', summary: '完成', draft: '替换后的草稿' }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-replace-draft-btn')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
+    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:advisor-settings-updated', {
+          detail: { ...DEFAULT_ADVISOR_CONFIG, advisorEnhancedEnabled: false },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.queryByTestId('advisor-undo-banner')).toBeNull());
+
+    // Re-enabling enhanced mode must NOT resurrect the cleared undo banner
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('rokbot:advisor-settings-updated', {
+          detail: { ...DEFAULT_ADVISOR_CONFIG, advisorEnhancedEnabled: true },
+        }),
+      );
+    });
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+    expect(screen.queryByTestId('advisor-undo-banner')).toBeNull();
   });
 });

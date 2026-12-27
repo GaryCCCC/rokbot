@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_ADVISOR_CONFIG,
+  DEFAULT_ADVISOR_STRATEGIES,
   type AgentSummary,
   type ModelRoutingConfig,
   type SuggestionsSettings,
@@ -151,9 +152,10 @@ describe('M4 AdvisorSettingsSection', () => {
     // Enhanced config is collapsed when OFF
     expect(screen.queryByTestId('advisor-enhanced-body')).toBeNull();
 
-    // Toggle ON -> enhanced config expands
+    // Toggle ON -> enhanced config expands, hides internal slot name from users
     fireEvent.click(screen.getByTestId('advisor-toggle'));
     await waitFor(() => expect(screen.getByTestId('advisor-enhanced-body')).toBeInTheDocument());
+    expect(screen.getByTestId('advisor-enhanced-body').textContent).not.toContain('suggestionsEnhanced');
 
     // Select suggestionsEnhanced model
     await waitFor(() => {
@@ -279,23 +281,37 @@ describe('M4 AdvisorSettingsSection', () => {
       expect(screen.getByTestId('advisor-settings-advisors-list').textContent).not.toContain('需求拆解');
     });
 
-    // 3. Edit a builtin button (打磨草稿 -> 重命名为 深度打磨) and then restore default
+    // 3. Edit a builtin button (优化提示词 -> 重命名为 深度打磨, 改图标与提示词) and then restore default
     fireEvent.click(screen.getByTestId('advisor-btn-edit-advisor-polish'));
     expect(screen.getByTestId('advisor-edit-form-advisor-polish')).toBeInTheDocument();
     fireEvent.change(screen.getByTestId('advisor-edit-label'), { target: { value: '深度打磨' } });
+    fireEvent.change(screen.getByTestId('advisor-edit-icon'), { target: { value: 'compass' } });
     fireEvent.change(screen.getByTestId('advisor-edit-prompt'), { target: { value: '自定义提示词内容' } });
     fireEvent.click(screen.getByTestId('advisor-edit-save'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).toContain('深度打磨');
+      const item = screen.getByTestId('advisor-setting-item-advisor-polish');
+      expect(item.textContent).toContain('深度打磨');
+      expect(item.querySelector('[data-advisor-icon="compass"]')).not.toBeNull();
     });
 
-    // Restore default -> restores to new built-in label (优化提示词)
+    // Restore default -> restores label (优化提示词), icon (sparkles), and built-in prompt
     fireEvent.click(screen.getByTestId('advisor-btn-reset-advisor-polish'));
     await waitFor(() => {
-      expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).toContain('优化提示词');
-      expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).not.toContain('深度打磨');
+      const item = screen.getByTestId('advisor-setting-item-advisor-polish');
+      expect(item.textContent).toContain('优化提示词');
+      expect(item.textContent).not.toContain('深度打磨');
+      expect(item.querySelector('[data-advisor-icon="sparkles"]')).not.toBeNull();
     });
+    const restoredButtons = (current.advisorConfig as { buttons: Array<{ id: string; label: string; icon?: string }> }).buttons;
+    const restoredStrategies = (current.advisorConfig as { strategies: Array<{ id: string; prompt: string }> }).strategies;
+    expect(restoredButtons.find((b) => b.id === 'advisor-polish')).toMatchObject({
+      label: '优化提示词',
+      icon: 'sparkles',
+    });
+    expect(restoredStrategies.find((s) => s.id === 'polish')?.prompt).toBe(
+      DEFAULT_ADVISOR_STRATEGIES.find((s) => s.id === 'polish')?.prompt,
+    );
   });
 
   it('rejects bad JSON and schema-invalid config on import with clear error without overwriting settings', async () => {

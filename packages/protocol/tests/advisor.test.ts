@@ -99,7 +99,7 @@ describe('prompt advisor seams', () => {
     expect(migrated.advisorConfig.strategies.find((s) => s.id === 'challenge')?.name).toBe('帮我挑刺');
   });
 
-  it('requires draft only for 打磨草稿 and not 卡壳诊断/说人话', () => {
+  it('requires draft only for 优化提示词 and not 帮我问/说人话', () => {
     const byId = new Map(DEFAULT_ADVISOR_STRATEGIES.map((s) => [s.id, s]));
     expect(advisorRequiresDraft(byId.get('polish'))).toBe(true);
     expect(advisorRequiresDraft(byId.get('stuck'))).toBe(false);

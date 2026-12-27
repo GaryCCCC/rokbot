@@ -538,30 +538,53 @@ export const Composer: React.FC<ComposerProps> = ({
     Array<{ cmd: string; desc: string; pluginId?: string; actionId?: string; insertText?: string }>
   >([]);
 
-  const applyAdvisorSettingsPayload = useCallback((settings: {
-    advisorEnhancedEnabled?: boolean;
-    advisorStrategyStyle?: 'poteto' | 'engineering';
-    advisorConfig?: Record<string, unknown>;
-    shortcutClickMode?: 'insert' | 'send';
-  }) => {
-    try {
-      const normalized = advisorDefaults({
-        advisorEnhancedEnabled: settings.advisorEnhancedEnabled === true,
-        advisorStrategyStyle: settings.advisorStrategyStyle === 'engineering' ? 'engineering' : 'poteto',
-        shortcutClickMode: settings.shortcutClickMode === 'send' ? 'send' : 'insert',
-        advisorConfig: settings.advisorConfig as never,
-      });
-      setAdvisorEnabled(normalized.advisorEnhancedEnabled);
-      setShortcutClickMode(normalized.shortcutClickMode);
-      setAdvisorButtons(normalized.advisorConfig.buttons);
-      setAdvisorStrategies(normalized.advisorConfig.strategies);
-    } catch {
-      setAdvisorEnabled(settings.advisorEnhancedEnabled === true);
-      setShortcutClickMode(settings.shortcutClickMode === 'send' ? 'send' : 'insert');
-      setAdvisorButtons(DEFAULT_ADVISOR_BUTTONS);
-      setAdvisorStrategies(DEFAULT_ADVISOR_STRATEGIES);
-    }
+  const closeAdvisorPopup = useCallback(() => {
+    advisorReqSeqRef.current += 1;
+    advisorAbortRef.current?.abort();
+    advisorAbortRef.current = null;
+    setAdvisorLoading(false);
+    setAdvisorActiveStrategyId(null);
+    setAdvisorError(null);
+    setAdvisorResult(null);
+    setAdvisorBinding(null);
   }, []);
+
+  const applyAdvisorSettingsPayload = useCallback(
+    (settings: {
+      advisorEnhancedEnabled?: boolean;
+      advisorStrategyStyle?: 'poteto' | 'engineering';
+      advisorConfig?: Record<string, unknown>;
+      shortcutClickMode?: 'insert' | 'send';
+    }) => {
+      try {
+        const normalized = advisorDefaults({
+          advisorEnhancedEnabled: settings.advisorEnhancedEnabled === true,
+          advisorStrategyStyle: settings.advisorStrategyStyle === 'engineering' ? 'engineering' : 'poteto',
+          shortcutClickMode: settings.shortcutClickMode === 'send' ? 'send' : 'insert',
+          advisorConfig: settings.advisorConfig as never,
+        });
+        setAdvisorEnabled(normalized.advisorEnhancedEnabled);
+        setShortcutClickMode(normalized.shortcutClickMode);
+        setAdvisorButtons(normalized.advisorConfig.buttons);
+        setAdvisorStrategies(normalized.advisorConfig.strategies);
+        if (!normalized.advisorEnhancedEnabled) {
+          closeAdvisorPopup();
+          setAdvisorUndoSnapshot(null);
+        }
+      } catch {
+        const nextEnabled = settings.advisorEnhancedEnabled === true;
+        setAdvisorEnabled(nextEnabled);
+        setShortcutClickMode(settings.shortcutClickMode === 'send' ? 'send' : 'insert');
+        setAdvisorButtons(DEFAULT_ADVISOR_BUTTONS);
+        setAdvisorStrategies(DEFAULT_ADVISOR_STRATEGIES);
+        if (!nextEnabled) {
+          closeAdvisorPopup();
+          setAdvisorUndoSnapshot(null);
+        }
+      }
+    },
+    [closeAdvisorPopup],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -604,16 +627,13 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   }, [agent.id, draft.text, advisorUndoSnapshot]);
 
-  const closeAdvisorPopup = useCallback(() => {
-    advisorReqSeqRef.current += 1;
-    advisorAbortRef.current?.abort();
-    advisorAbortRef.current = null;
-    setAdvisorLoading(false);
-    setAdvisorActiveStrategyId(null);
-    setAdvisorError(null);
-    setAdvisorResult(null);
-    setAdvisorBinding(null);
-  }, []);
+  // Close popup (aborting in-flight request) and clear undo snapshot if enhanced mode is disabled
+  useEffect(() => {
+    if (!advisorEnabled) {
+      closeAdvisorPopup();
+      setAdvisorUndoSnapshot(null);
+    }
+  }, [advisorEnabled, closeAdvisorPopup]);
 
   const stopAdvisor = useCallback(() => {
     closeAdvisorPopup();
@@ -765,14 +785,10 @@ export const Composer: React.FC<ComposerProps> = ({
     [advisorBinding, agent.id, closeAdvisorPopup, draft.text, pushToast, writeProgrammaticDraft],
   );
 
-  const handleAdvisorDirectSend = useCallback(
+  const sendDirectOverride = useCallback(
     (text: string, opts: { clearMainDraft: boolean }) => {
-      if (!advisorBinding || advisorBinding.agentId !== agent.id) {
-        pushToast('已切换对话 Bot，为防止误发已阻止直接发送', 'warning');
-        return;
-      }
       const trimmed = text.trim();
-      if (!trimmed || !canDirectSend) return;
+      if (!trimmed || !canDirectSend) return false;
       completionAbortRef.current?.abort();
       recordRecentSent(agent.id, trimmed);
       setGhostCompletion('');
@@ -782,23 +798,33 @@ export const Composer: React.FC<ComposerProps> = ({
         setDraftText(agent.id, '');
         requestAnimationFrame(() => recomputeTextareaHeight(''));
       }
-      closeAdvisorPopup();
       onBeforeSend?.();
       void sendMessage(agent.id, { overrideText: trimmed, clearDraft: opts.clearMainDraft });
       onSent?.();
+      return true;
     },
     [
-      advisorBinding,
       agent.id,
       canDirectSend,
-      closeAdvisorPopup,
       onBeforeSend,
       onSent,
-      pushToast,
       recomputeTextareaHeight,
       sendMessage,
       setDraftText,
     ],
+  );
+
+  const handleAdvisorDirectSend = useCallback(
+    (text: string, opts: { clearMainDraft: boolean }) => {
+      if (!advisorBinding || advisorBinding.agentId !== agent.id) {
+        pushToast('已切换对话 Bot，为防止误发已阻止直接发送', 'warning');
+        return;
+      }
+      if (!text.trim() || !canDirectSend) return;
+      closeAdvisorPopup();
+      sendDirectOverride(text, opts);
+    },
+    [advisorBinding, agent.id, canDirectSend, closeAdvisorPopup, pushToast, sendDirectOverride],
   );
 
   const copyAdvisorText = useCallback(
@@ -1906,12 +1932,12 @@ export const Composer: React.FC<ComposerProps> = ({
       }`}
     >
       {/* Zero-jitter floating overlays anchored above composer (position: absolute; bottom: 100%) */}
-      {(showSuggestionsBar || advisorEnabled || advisorBinding || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
+      {(showSuggestionsBar || advisorEnabled || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
         <div
           style={{ position: 'absolute', bottom: '100%' }}
           className="left-4 right-4 sm:left-6 sm:right-6 pb-2 z-30 flex flex-col gap-2 pointer-events-none"
         >
-          {advisorBinding && (
+          {advisorEnabled && advisorBinding && (
             <PromptAdvisorPopup
               currentAgentId={agent.id}
               currentDraft={draft.text}
@@ -1941,18 +1967,15 @@ export const Composer: React.FC<ComposerProps> = ({
               onRunAdvisor={runAdvisor}
               onTriggerShortcut={(button) => {
                 const text = button.text || button.prompt || '';
-                if (!text.trim()) return;
+                const trimmed = text.trim();
+                if (!trimmed) return;
+                if (shortcutClickMode === 'send') {
+                  sendDirectOverride(trimmed, { clearMainDraft: false });
+                  return;
+                }
                 const latestDraft = useChatStore.getState().draftByAgent[agent.id]?.text ?? draft.text;
                 const nextText = applyShortcutTextToDraft(latestDraft, text);
                 writeProgrammaticDraft(nextText);
-                if (shortcutClickMode === 'send' && canDirectSend) {
-                  queueMicrotask(() => {
-                    recordRecentSent(agent.id, nextText);
-                    onBeforeSend?.();
-                    void sendMessage(agent.id);
-                    onSent?.();
-                  });
-                }
               }}
             />
           ) : showSuggestionsBar && (
@@ -2400,7 +2423,7 @@ export const Composer: React.FC<ComposerProps> = ({
       {/* Unified Sand frosted composer glass box (inline undo + quote + staged attachments + input row) */}
       <div className="relative flex flex-col rounded-[24px] rok-glass bg-[var(--rok-bg-card)]/95 border border-[var(--rok-glass-stroke)] shadow-[var(--rok-shadow-composer)] rok-squircle">
         {/* Normal-flow compact Undo strip at top of composer (never covers chat messages) */}
-        {advisorUndoSnapshot && advisorUndoSnapshot.agentId === agent.id && !advisorBinding && (
+        {advisorEnabled && advisorUndoSnapshot && advisorUndoSnapshot.agentId === agent.id && !advisorBinding && (
           <div
             data-testid="advisor-undo-banner"
             className="mx-2.5 mt-2 mb-0.5 px-2.5 py-1 rounded-[10px] bg-[var(--rok-bg-surface-2)]/85 border border-[var(--rok-border-subtle)] flex items-center justify-between gap-2 text-[12px] text-[var(--rok-text-secondary)]"

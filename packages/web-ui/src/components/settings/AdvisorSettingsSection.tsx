@@ -874,12 +874,12 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
-                {bi('参谋模型（suggestionsEnhanced）', 'Advisor Model (suggestionsEnhanced)', lang)}
+                {bi('参谋模型', 'Advisor Model', lang)}
               </div>
               <div className="text-[11.5px] text-[var(--rok-text-muted)]">
                 {bi(
-                  '旁路只读模型槽位（25s 超时），未单独指定时自动回退至建议模型或默认模型。',
-                  'Side read-only model slot (25s timeout); falls back to suggestions/default route if unset.',
+                  '只读分析模型（25s 超时），未单独指定时自动回退至建议模型或默认模型。',
+                  'Read-only analysis model (25s timeout); falls back to suggestions or default model when unset.',
                   lang,
                 )}
               </div>
@@ -890,10 +890,10 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               value={currentModelProfileId}
               disabled={!canConfigureModel || savingModel || !modelConfig}
               onChange={(e) => void handleModelChange(e.target.value)}
-              className="h-8 px-2.5 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/70 text-[12px] text-[var(--rok-text-primary)] min-w-[200px] max-w-full cursor-pointer outline-none disabled:opacity-50"
+              className="h-8 px-2.5 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/70 text-[12px] text-[var(--rok-text-primary)] sm:min-w-[230px] shrink-0 max-w-full cursor-pointer outline-none disabled:opacity-50"
             >
               <option value="">
-                {bi('沿用建议 / 默认模型（自动回退）', 'Follow suggestions / default route', lang)}
+                {bi('自动回退（沿用建议/默认）', 'Auto (suggestions / default)', lang)}
               </option>
               {(modelConfig?.profiles ?? []).map((prof) => {
                 const provName = providerNameById.get(prof.providerId) ?? prof.providerId;

@@ -309,7 +309,17 @@ describe('PromptAdvisorToolbar (M2)', () => {
         expect(wide.className).toContain('hidden');
       });
 
-      // Now container widens to 960px (>= threshold 936px) -> expands back to wide single-line bar
+      // Hysteresis includes chromeDelta (720 - 700 = 20): threshold is 920 + 20 + 16 = 956.
+      // At 940px (< 956px), toolbar stays collapsed to avoid flicker.
+      rootWidth = 940;
+      wideClientWidth = 920;
+      wideScrollWidth = 920;
+      act(() => {
+        activeCallbacks.forEach((cb) => cb([], {} as ResizeObserver));
+      });
+      expect(wide.className).toContain('hidden');
+
+      // Now container widens to 960px (>= threshold 956px) -> expands back to wide single-line bar
       rootWidth = 960;
       wideClientWidth = 940;
       wideScrollWidth = 920;

@@ -71,7 +71,8 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
       const clientW = wideEl.clientWidth;
       const scrollW = wideEl.scrollWidth;
       if (clientW > 0 && scrollW > clientW + 1) {
-        overflowThresholdRef.current = scrollW + 16;
+        const chromeDelta = Math.max(0, containerWidth - clientW);
+        overflowThresholdRef.current = scrollW + chromeDelta + 16;
         isOverflowingRef.current = true;
         setIsOverflowing(true);
       }
@@ -81,15 +82,21 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
     }
   }, [compact]);
 
-  useEffect(() => {
-    overflowThresholdRef.current = 0;
-    isOverflowingRef.current = false;
-    setIsOverflowing(false);
-  }, [barSignature, compact]);
+  const prevResetKeyRef = useRef<string>(`${compact ? '1' : '0'}|${barSignature}`);
 
   useLayoutEffect(() => {
+    const resetKey = `${compact ? '1' : '0'}|${barSignature}`;
+    if (prevResetKeyRef.current !== resetKey) {
+      prevResetKeyRef.current = resetKey;
+      overflowThresholdRef.current = 0;
+      if (isOverflowingRef.current) {
+        isOverflowingRef.current = false;
+        setIsOverflowing(false);
+        return;
+      }
+    }
     measureOverflow();
-  }, [measureOverflow, barSignature]);
+  }, [measureOverflow, barSignature, compact, isOverflowing]);
 
   useEffect(() => {
     const rootEl = rootRef.current;
