@@ -1,4 +1,4 @@
-import type { AgentSummary } from '@rokbot/protocol';
+import { formatCronSchedule, type AgentSummary } from '@rokbot/protocol';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -85,6 +85,7 @@ import {
   resolveWidgetOptionValue,
 } from './InteractiveFormCard';
 import { MarkdownContent, splitMarkdownTableSegments } from './MarkdownContent';
+import { CanvasFeedbackCard, parseCanvasFeedbackPrompt } from './CanvasFeedbackCard';
 import {
   extractEntryAttachments,
   resolveLegacyAttachmentFallbackText,
@@ -270,6 +271,13 @@ export function extractProseMirrorText(richText: unknown): string {
   };
 
   return walk(node).trim();
+}
+
+const SCREEN_CONTEXT_PREFIX_RE = /^(?:\[Screen Context #\d+:[^\n]*\]\s*\n?)+/i;
+
+export function stripScreenContextPrefix(raw: string): string {
+  if (!raw || !raw.includes('[Screen Context #')) return raw;
+  return raw.replace(SCREEN_CONTEXT_PREFIX_RE, '').trimStart();
 }
 
 export interface CanvasPreviewTarget {
@@ -1204,8 +1212,14 @@ const RoutineSuggestionCard: React.FC<{
               {suggestion.name}
             </div>
             {suggestion.cron && (
-              <div className="text-[11px] font-mono text-[var(--rok-text-muted)]">
-                {suggestion.cron}
+              <div
+                className="text-[11px] text-[var(--rok-text-muted)] truncate"
+                title={suggestion.cron}
+                data-raw-cron={suggestion.cron}
+              >
+                {suggestion.triggerType === 'webhook'
+                  ? bi('当 Webhook 被触发时', 'When webhook is triggered', lang)
+                  : formatCronSchedule(suggestion.cron, lang)}
               </div>
             )}
           </div>
@@ -2137,6 +2151,10 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
     isStreaming = Boolean(msg.isStreaming);
     textContent = msg.content || extractProseMirrorText(msg.richText);
   }
+  const displayUserText = isUser ? stripScreenContextPrefix(textContent) : textContent;
+  if (isUser && displayUserText !== textContent) {
+    textContent = displayUserText;
+  }
 
   const replyToId = (entry as { replyTo?: string }).replyTo;
   const quotedTarget =
@@ -2617,7 +2635,11 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
 
   const imageAtts = attachments.filter((a) => a.kind === 'image');
   const otherAtts = attachments.filter((a) => a.kind !== 'image');
-  const hasUserTextBubble = Boolean(editing || textContent);
+  const hasUserTextBubble = Boolean(editing || textContent.trim());
+  const parsedCanvasFeedback = useMemo(
+    () => (isUser && !editing && textContent ? parseCanvasFeedbackPrompt(textContent) : null),
+    [isUser, editing, textContent],
+  );
 
   const rawInterBot = entry as { fromAgent?: unknown; toAgent?: unknown };
   const fromRef = resolvePeerRef(rawInterBot.fromAgent);
@@ -3172,6 +3194,28 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
           {isUser ? (
             <>
               {hasUserTextBubble && !loneLinkMsg && (
+                parsedCanvasFeedback ? (
+                  <div
+                    data-context-selected={isContextActive ? 'true' : undefined}
+                    onContextMenu={(e) => {
+                      if (multiSelectMode) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openContextMenu(pointAnchor(e.clientX, e.clientY), 'end');
+                    }}
+                    className={`max-w-full min-w-0 ${userContextBgClass}`}
+                  >
+                    <CanvasFeedbackCard
+                      feedback={parsedCanvasFeedback}
+                      highlightQuery={highlightQuery}
+                    />
+                    {isEdited && (
+                      <div className="mt-1 text-[10.5px] opacity-65 text-right">
+                        {bi('已编辑', 'edited', lang)}
+                      </div>
+                    )}
+                  </div>
+                ) : (
                 <div
                   data-context-selected={isContextActive ? 'true' : undefined}
                   onContextMenu={(e) => {
@@ -3244,6 +3288,7 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
                     </div>
                   )}
                 </div>
+                )
               )}
               {/* AfterBubbleImages BELOW user bubble */}
               {renderImagesBlock('mt-0.5')}
