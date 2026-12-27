@@ -178,7 +178,7 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
     'h-[26px] px-2 rounded-full border border-[#D6E8FF] dark:border-[#1D6CE0]/30 text-[12px] font-medium whitespace-nowrap inline-flex items-center gap-1 shrink-0 transition cursor-pointer bg-[#EBF4FF] dark:bg-[#1D6CE0]/18 text-[#1D6CE0] dark:text-[#7AB8FF] hover:bg-[#DCEBFF] dark:hover:bg-[#1D6CE0]/26';
 
   const menuContainerClass =
-    'absolute bottom-full mb-1.5 z-40 min-w-[210px] max-w-[300px] max-h-[320px] overflow-y-auto rounded-[14px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] shadow-[0_12px_32px_rgba(0,0,0,0.16)] p-1.5';
+    'absolute bottom-full mb-1.5 z-40 min-w-[210px] max-w-[300px] max-h-[min(60vh,420px)] overflow-y-auto rounded-[14px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] shadow-[0_12px_32px_rgba(0,0,0,0.16)] p-1.5';
 
   const forceCompact = compact || measuredNarrow === true;
   const forceWide = !compact && measuredNarrow === false;

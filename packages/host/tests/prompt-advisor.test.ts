@@ -11,11 +11,11 @@ afterEach(async () => { while (active.length) { const item = active.pop()!; awai
 async function host() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rokbot-advisor-'));
   const server = createHostServer({ dataDir: dir, port: 0, forceDemoLlm: true });
-  server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'admin-password-1' });
+  const admin = server.auth.setupFirstRun({ username: 'admin', displayName: 'Admin', password: 'admin-password-1' });
   await server.start(false);
   const login = server.auth.login({ deviceName: 'test', platform: 'web', username: 'admin', password: 'admin-password-1' }, server.url);
   active.push({ server, dir });
-  return { server, token: login.token };
+  return { server, token: login.token, adminUserId: admin.id };
 }
 
 describe('enhanced suggestions route', () => {
@@ -52,18 +52,230 @@ describe('enhanced suggestions route', () => {
     expect(after).toBe(before);
   });
 
-  it('rejects advisorConfig when maxContextChars is below minimum 256', async () => {
+  it('enforces exact maxContextChars boundary: 255 rejected (400) and 256 accepted (200)', async () => {
+    const { server, token } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const rejected = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        advisorEnhancedEnabled: true,
+        advisorConfig: { maxContextEntries: 1, maxContextChars: 255 },
+      }),
+    });
+    expect(rejected.status).toBe(400);
+
+    const accepted = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({
+        advisorEnhancedEnabled: true,
+        advisorConfig: { maxContextEntries: 1, maxContextChars: 256 },
+      }),
+    });
+    expect(accepted.status).toBe(200);
+  });
+
+  it('returns 暂无上文 for context-dependent advisors in a new session with no history', async () => {
     const { server, token } = await host();
     const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
     const putRes = await fetch(`${server.url}/local/suggestions/settings`, {
       method: 'PUT',
       headers: auth,
-      body: JSON.stringify({
-        advisorEnhancedEnabled: true,
-        advisorConfig: { maxContextEntries: 1, maxContextChars: 32 },
-      }),
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
     });
-    expect(putRes.status).toBe(400);
+    expect(putRes.status).toBe(200);
+
+    for (const strategyId of ['plain', 'progress', 'stuck', 'challenge']) {
+      const res = await fetch(`${server.url}/local/suggestions/advise`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ agentId: 'main', strategyId, draft: '' }),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { noHistory: boolean; summary: string; contextMessageCount: number };
+      expect(body.noHistory).toBe(true);
+      expect(body.summary).toBe('暂无上文');
+      expect(body.contextMessageCount).toBe(0);
+    }
+  });
+
+  it('enforces per-advisor context windows, 420/4500/6000 caps, tool-output filtering, and zero transcript_entries writes', async () => {
+    const { server, token, adminUserId } = await host();
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const putRes = await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
+    });
+    expect(putRes.status).toBe(200);
+
+    // Seed 22 alternating user/assistant messages (including send-message without explicit role) + tool noise
+    const now = Date.now();
+    for (let i = 0; i < 11; i += 1) {
+      server.db.appendTranscriptEntry('main', {
+        kind: 'message',
+        id: `u-${i}`,
+        role: 'user',
+        content: `用户问题 ${i}: ` + 'u'.repeat(300),
+        timestampMs: now + i * 3,
+      });
+      server.db.appendTranscriptEntry('main', {
+        kind: 'tool-result',
+        id: `t-${i}`,
+        toolName: 'exec',
+        content: 'RAW TOOL OUTPUT SHOULD NEVER COUNT ' + 'x'.repeat(800),
+        timestampMs: now + i * 3 + 1,
+      });
+      server.db.appendTranscriptEntry('main', {
+        kind: 'send-message',
+        id: `a-${i}`,
+        streaming: false,
+        message: { type: 'text', content: `Bot 回复 ${i}: ` + 'a'.repeat(300) },
+        timestampMs: now + i * 3 + 2,
+      });
+    }
+    const before = Number(
+      (server.db.db.prepare('SELECT COUNT(*) AS n FROM transcript_entries').get() as { n: number }).n,
+    );
+
+    // 1. 说人话 (plain): last 2 assistant replies only (send-message recognized as assistant)
+    const plainRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'plain', draft: '' }),
+    });
+    expect(plainRes.status).toBe(200);
+    const plainBody = (await plainRes.json()) as {
+      template: string;
+      noHistory: boolean;
+      contextMessageCount: number;
+      contextTruncated: boolean;
+    };
+    expect(plainBody.template).toBe('explain');
+    expect(plainBody.noHistory).toBe(false);
+    expect(plainBody.contextMessageCount).toBe(2);
+    expect(plainBody.contextTruncated).toBe(true);
+
+    // 2. 卡壳诊断 (stuck) & 打磨草稿 (polish): last 10 messages (excluding tool rows), 4500 total cap
+    const stuckRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'stuck', draft: '' }),
+    });
+    expect(stuckRes.status).toBe(200);
+    const stuckBody = (await stuckRes.json()) as {
+      template: string;
+      contextMessageCount: number;
+      contextTruncated: boolean;
+    };
+    expect(stuckBody.template).toBe('options');
+    expect(stuckBody.contextMessageCount).toBe(10);
+    expect(stuckBody.contextTruncated).toBe(true);
+
+    // 3. 捋进度 (progress): 18 messages with 6000 char budget (18 * ~310 chars = ~5580 < 6000)
+    const progressRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'progress', draft: '' }),
+    });
+    expect(progressRes.status).toBe(200);
+    const progressBody = (await progressRes.json()) as {
+      template: string;
+      contextMessageCount: number;
+      contextTruncated: boolean;
+    };
+    expect(progressBody.template).toBe('explain');
+    expect(progressBody.contextMessageCount).toBe(18);
+    expect(progressBody.contextTruncated).toBe(true);
+
+    // 4. Verify 420-char per-message truncation triggers contextTruncated even with a single message
+    const mainRec = server.db.getAgentRecord('main')!;
+    server.db.insertAgent({
+      ...mainRec,
+      id: 'bot-long-msg',
+      name: 'LongMsgBot',
+      ownerUserId: adminUserId,
+      isActive: false,
+    });
+    server.db.appendTranscriptEntry('bot-long-msg', {
+      kind: 'send-message',
+      id: 'a-long-1',
+      streaming: false,
+      message: { type: 'text', content: 'L'.repeat(600) },
+      timestampMs: Date.now(),
+    });
+    const longRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'bot-long-msg', strategyId: 'plain', draft: '' }),
+    });
+    expect(longRes.status).toBe(200);
+    const longBody = (await longRes.json()) as { contextMessageCount: number; contextTruncated: boolean };
+    expect(longBody.contextMessageCount).toBe(1);
+    expect(longBody.contextTruncated).toBe(true);
+
+    // Verify 4500 vs 6000 total budget cap when messages are 420 chars each (15 * 420 = 6300)
+    server.db.insertAgent({
+      ...mainRec,
+      id: 'bot-cap-test',
+      name: 'CapBot',
+      ownerUserId: adminUserId,
+      isActive: false,
+    });
+    for (let i = 0; i < 16; i += 1) {
+      server.db.appendTranscriptEntry('bot-cap-test', {
+        kind: 'message',
+        id: `cap-${i}`,
+        role: i % 2 === 0 ? 'user' : 'assistant',
+        content: 'C'.repeat(420),
+        timestampMs: now + i,
+      });
+    }
+    const capProgressRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'bot-cap-test', strategyId: 'progress', draft: '' }),
+    });
+    const capProgressBody = (await capProgressRes.json()) as {
+      contextMessageCount: number;
+      contextTruncated: boolean;
+    };
+    // ceil(6000 / 420) = 15 (14 full + 1 partial 120 chars), truncated from 16
+    expect(capProgressBody.contextMessageCount).toBe(15);
+    expect(capProgressBody.contextTruncated).toBe(true);
+
+    // Verify ZERO transcript_entries were written by any advise call
+    const afterAll = Number(
+      (server.db.db.prepare('SELECT COUNT(*) AS n FROM transcript_entries WHERE agent_id = ?').get('main') as { n: number }).n,
+    );
+    expect(afterAll).toBe(before);
+  });
+
+  it('denies cross-bot access when a member requests advise for another user bot', async () => {
+    const { server } = await host();
+    server.auth.createUser({
+      username: 'alice',
+      displayName: 'Alice',
+      password: 'alice-password-123',
+      role: 'member',
+    });
+    const aliceLogin = server.auth.login(
+      { deviceName: 'alice-web', platform: 'web', username: 'alice', password: 'alice-password-123' },
+      server.url,
+    );
+    const aliceAuth = { Authorization: `Bearer ${aliceLogin.token}`, 'content-type': 'application/json' };
+    await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: aliceAuth,
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
+    });
+    const denied = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: aliceAuth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'stuck', draft: 'hello' }),
+    });
+    expect(denied.status).toBe(404);
   });
 
   it('returns Chinese presets and migrates quick phrases into shortcut buttons without data loss', async () => {

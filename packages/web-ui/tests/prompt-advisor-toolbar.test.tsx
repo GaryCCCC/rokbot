@@ -165,6 +165,47 @@ describe('PromptAdvisorToolbar (M2)', () => {
     expect(screen.getByTestId('advisor-btn-advisor-polish')).not.toBeDisabled();
   });
 
+  it('renders narrow compact pills and closes menus with Esc and outside click', () => {
+    render(
+      <div>
+        <button type="button" data-testid="outside-area">
+          Outside
+        </button>
+        <PromptAdvisorToolbar
+          buttons={DEFAULT_ADVISOR_BUTTONS}
+          strategies={DEFAULT_ADVISOR_STRATEGIES}
+          draftText=""
+          loading={false}
+          compact={true}
+          onRunAdvisor={vi.fn()}
+          onTriggerShortcut={vi.fn()}
+        />
+      </div>,
+    );
+
+    const compactBar = screen.getByTestId('advisor-toolbar-compact');
+    expect(compactBar.className).toContain('flex');
+    expect(screen.getByTestId('advisor-toolbar-wide').className).toContain('hidden');
+
+    // Open compact advisor menu and close via Esc
+    fireEvent.click(screen.getByTestId('advisor-compact-trigger'));
+    expect(screen.getByTestId('advisor-compact-menu')).toBeInTheDocument();
+    expect(screen.getByTestId('advisor-compact-btn-advisor-polish')).toBeDisabled();
+    expect(screen.getByTestId('advisor-compact-btn-advisor-stuck')).not.toBeDisabled();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('advisor-compact-menu')).toBeNull();
+
+    // Open compact shortcut menu and close via outside mousedown
+    fireEvent.click(screen.getByTestId('shortcut-compact-trigger'));
+    const shortcutMenu = screen.getByTestId('shortcut-compact-menu');
+    expect(shortcutMenu).toBeInTheDocument();
+    expect(shortcutMenu.textContent).toContain('复盘沉淀');
+
+    fireEvent.mouseDown(screen.getByTestId('outside-area'));
+    expect(screen.queryByTestId('shortcut-compact-menu')).toBeNull();
+  });
+
   it('fills empty draft and newline-appends on subsequent shortcut clicks without auto-sending', () => {
     expect(applyShortcutTextToDraft('', '第一句')).toBe('第一句');
     expect(applyShortcutTextToDraft('   ', '第一句')).toBe('第一句');

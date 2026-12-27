@@ -1255,11 +1255,11 @@ export async function handleLocalRoute(
       matchedStrategy?.inputPolicy === 'long-context';
 
     // Read-only access to current session transcript_entries ONLY; never write DB, never scan other bots.
-    const rawTailLimit = Math.max(maxEntries * 4, 60);
+    const rawTailLimit = Math.max(maxEntries * 6, 120);
     const tail = deps.db.getTranscriptTail(agentId, undefined, rawTailLimit).entries;
     const rawContextEntries = tail
       .filter((entry) => {
-        if (entry.kind !== 'message' && entry.kind !== 'send-message') return false;
+        if (entry.kind !== 'message' && entry.kind !== 'send-message' && entry.kind !== 'agent-message') return false;
         const role = (entry as { role?: string }).role;
         if (role === 'tool' || role === 'system') return false;
         const msg = (entry as { message?: { type?: string } }).message;
@@ -1281,9 +1281,17 @@ export async function handleLocalRoute(
               : typeof value.message?.text === 'string'
                 ? value.message.text
                 : '';
+        const role =
+          value.kind === 'send-message' || value.kind === 'agent-message'
+            ? value.role === 'user'
+              ? 'user'
+              : 'assistant'
+            : value.role === 'assistant'
+              ? 'assistant'
+              : 'user';
         return {
           kind: value.kind,
-          role: value.role === 'assistant' ? 'assistant' : 'user',
+          role,
           content: rawContent,
         };
       });
@@ -1330,8 +1338,18 @@ export async function handleLocalRoute(
     });
 
     const abort = new AbortController();
-    const timeout = setTimeout(() => abort.abort(), 25_000);
-    const onClose = () => abort.abort();
+    let timedOut = false;
+    let clientAborted = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      abort.abort();
+    }, 25_000);
+    const onClose = () => {
+      if (!res.writableEnded) {
+        clientAborted = true;
+        abort.abort();
+      }
+    };
     req.once('close', onClose);
     const signal = abort.signal;
     let raw = '';
@@ -1342,15 +1360,22 @@ export async function handleLocalRoute(
           { messages: [{ role: 'system', content: prompt }], signal },
           'suggestionsEnhanced',
         )) {
-          if (event.type === 'text') raw += event.delta;
+          if (event.type === 'discard-prefix-as-reasoning') raw = '';
+          else if (event.type === 'text') raw += event.delta;
         }
       }
     } catch (error) {
-      if (!(error instanceof Error && error.name === 'AbortError')) throw error;
+      if (clientAborted) return true;
+      if (timedOut || (error instanceof Error && error.name === 'AbortError')) {
+        throw new HttpError(504, '参谋生成超时（25s），请重试');
+      }
+      throw error;
     } finally {
       clearTimeout(timeout);
       req.off('close', onClose);
     }
+
+    if (clientAborted || res.writableEnded) return true;
 
     const cleanedRaw = stripThinkTagBlocks(raw).trim();
     const result: AdvisorResultView = cleanedRaw

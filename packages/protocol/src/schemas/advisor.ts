@@ -509,7 +509,9 @@ export function boundAdvisorContextDetailed(
   const assistantOnly = options.assistantOnly === true;
 
   const eligible = entries.filter((entry) => {
-    if (entry.kind && entry.kind !== 'message' && entry.kind !== 'send-message') return false;
+    if (entry.kind && entry.kind !== 'message' && entry.kind !== 'send-message' && entry.kind !== 'agent-message') {
+      return false;
+    }
     if (entry.role === 'tool' || entry.role === 'system') return false;
     if (assistantOnly) {
       if (entry.role !== 'assistant') return false;
@@ -588,10 +590,10 @@ export function stripBareMarkdownForRewrite(text: string): string {
   const stripped = withInlineProtected
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
-    .replace(/(^|[^\*])\*([^*\n]+)\*(?!\*)/g, '$1$2')
-    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/(^|[\s(（【「])__([^_\n]+)__(?=[\s.,!?;:，。！？；：)）】」]|$)/g, '$1$2')
+    .replace(/(^|[\s(（【「])\*([^*\n]+)\*(?=[\s.,!?;:，。！？；：)）】」]|$)/g, '$1$2')
+    .replace(/~~([^~\n]+)~~/g, '$1')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1 ($2)');
 
   const restoredInline = stripped.replace(/\uE002INLINECODE_(\d+)\uE003/g, (_, n) => inlineCodes[Number(n)] ?? '');
@@ -644,7 +646,8 @@ export function buildAdvisorPrompt(input: {
 }
 
 export function parseAdvisorResult(raw: string, template: AdvisorResultViewKind = 'rewrite'): AdvisorResultView {
-  const match = /\{[\s\S]*\}/.exec(raw);
+  const unfenced = raw.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
+  const match = /\{[\s\S]*\}/.exec(unfenced);
   let value: Record<string, unknown> = {};
   if (match) {
     try {
@@ -656,14 +659,26 @@ export function parseAdvisorResult(raw: string, template: AdvisorResultViewKind 
       value = {};
     }
   }
+  if (Array.isArray(value.options)) {
+    value.options = value.options
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item, idx) => ({
+        ...item,
+        id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `opt-${idx + 1}`,
+        label:
+          typeof item.label === 'string' && item.label.trim()
+            ? item.label.trim()
+            : `选项 ${String.fromCharCode(65 + idx)}`,
+      }));
+  }
   const normalizedInput: Record<string, unknown> = { ...value, template };
   const parsed = AdvisorResultViewSchema.safeParse(normalizedInput);
   const base = parsed.success
     ? parsed.data
     : AdvisorResultViewSchema.parse({
         template,
-        summary: raw.trim().slice(0, 4000),
-        draft: template === 'rewrite' ? raw.trim().slice(0, 4000) : '',
+        summary: unfenced.slice(0, 4000),
+        draft: template === 'rewrite' ? unfenced.slice(0, 4000) : '',
       });
   const cleanedDraft = template === 'rewrite' && base.draft ? stripBareMarkdownForRewrite(base.draft) : base.draft;
   return {

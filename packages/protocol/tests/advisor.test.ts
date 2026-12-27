@@ -117,19 +117,36 @@ describe('prompt advisor seams', () => {
     expect(prompt.indexOf(PROTECTED_ADVISOR_SYSTEM_LAYER)).toBeLessThan(prompt.indexOf('USER STRATEGY PROMPT'));
   });
 
-  it('strips bare markdown in rewrite output while preserving commands, paths, and code blocks', () => {
-    const raw = '## 目标\n请**检查** `/etc/hosts` 并运行：\n```bash\nrg -n "foo" packages/host\n```\n不要修改其他文件。';
+  it('strips bare markdown in rewrite output while preserving commands, paths, identifiers, and code blocks', () => {
+    const raw =
+      '## 目标\n请**检查** `/etc/hosts`、pkg/__init__.py 和 packages/*/dist/*.js，并运行：\n```bash\nrg -n "foo" packages/host\n```\n不要修改其他文件。';
     const stripped = stripBareMarkdownForRewrite(raw);
     expect(stripped).not.toContain('## ');
     expect(stripped).not.toContain('**检查**');
     expect(stripped).toContain('检查');
     expect(stripped).toContain('`/etc/hosts`');
+    expect(stripped).toContain('pkg/__init__.py');
+    expect(stripped).toContain('packages/*/dist/*.js');
     expect(stripped).toContain('```bash\nrg -n "foo" packages/host\n```');
 
-    const parsed = parseAdvisorResult(JSON.stringify({ draft: raw, summary: '已打磨', changes: ['补全目标'] }), 'rewrite');
+    const parsed = parseAdvisorResult(
+      '```json\n' + JSON.stringify({ draft: raw, summary: '已打磨', changes: ['补全目标'] }) + '\n```',
+      'rewrite',
+    );
     expect(parsed.draft).toContain('`/etc/hosts`');
+    expect(parsed.draft).toContain('pkg/__init__.py');
     expect(parsed.draft).toContain('```bash\nrg -n "foo" packages/host\n```');
     expect(parsed.draft).not.toContain('## ');
+
+    const opts = parseAdvisorResult(
+      JSON.stringify({
+        summary: '诊断',
+        terms: [{ term: '边界', explanation: '这次不做什么' }],
+        options: [{ label: '方案 A', prompt: '先列边界' }],
+      }),
+      'options',
+    );
+    expect(opts.options[0]?.id).toBe('opt-1');
   });
 
   it('protects drafts with a hash and rejects conflicts', () => {
