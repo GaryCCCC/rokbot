@@ -2650,7 +2650,7 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
   };
 
   const refreshAdminOverview = async () => {
-    if (isMember) return;
+    if (isMember || hostUpdating) return;
     try {
       const ov = await api.getUpdatesOverview({ refresh: true });
       setAdminOverview(ov);
@@ -2686,22 +2686,42 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
           lang,
         ),
       );
-      // Poll until Host is back online
+      // Poll until the restarted Host is back online on the target version
       const started = Date.now();
-      while (Date.now() - started < 30_000) {
+      const targetVersion = typeof res.version === 'string' ? res.version.trim() : '';
+      const requireVersionMatch = Boolean(targetVersion && res.restarting);
+      let recovered = false;
+      while (Date.now() - started < 45_000) {
         await new Promise((r) => setTimeout(r, 1200));
         try {
           const st = await api.getHostStatus();
           if (st?.hostVersion) {
-            useSessionStore.setState({ hostVersion: st.hostVersion });
-            setHostUpdatingNotice(null);
-            pushToast(bi(`Host 无感更新完成：v${res.version}`, `Host updated seamlessly: v${res.version}`, lang), 'success');
-            await loadHostUpdatesConfig();
-            break;
+            const reachedTarget =
+              !requireVersionMatch || compareSemver(st.hostVersion, targetVersion) >= 0;
+            if (reachedTarget) {
+              recovered = true;
+              useSessionStore.setState({ hostVersion: st.hostVersion });
+              setHostUpdatingNotice(null);
+              pushToast(
+                bi(`Host 无感更新完成：v${st.hostVersion}`, `Host updated seamlessly: v${st.hostVersion}`, lang),
+                'success',
+              );
+              await loadHostUpdatesConfig();
+              break;
+            }
           }
         } catch {
-          // still restarting
+          // still restarting (502 / connection reset during handoff is expected)
         }
+      }
+      if (!recovered) {
+        setHostUpdatingNotice(
+          bi(
+            'Host 仍在重启恢复中，请稍后点击刷新查看状态。',
+            'Host is still restarting; please click Refresh shortly to check status.',
+            lang,
+          ),
+        );
       }
     } catch (err) {
       setHostUpdatingNotice(null);
@@ -3430,13 +3450,23 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                     latestVersion: pc.latestVersion,
                     updateAvailable: pc.updateAvailable,
                   });
+                  const trimmedAppVersion = typeof pc.appVersion === 'string' ? pc.appVersion.trim() : '';
+                  const hasValidSemver = /^v?\d+\.\d+/i.test(trimmedAppVersion);
+                  const isLegacyLinuxVersion =
+                    hasValidSemver && compareSemver(trimmedAppVersion, '0.2.0') < 0;
                   const isLegacyLinuxError =
                     typeof pc.updateError === 'string' &&
                     /not implemented for platform:\s*linux/i.test(pc.updateError);
                   const needsManualLinuxUpdate =
                     pc.normalizedPlatform === 'linux' &&
-                    (isLegacyLinuxError ||
-                      Boolean(pc.appVersion?.trim() && compareSemver(pc.appVersion.trim(), '0.2.0') < 0));
+                    (isLegacyLinuxVersion || (!hasValidSemver && isLegacyLinuxError));
+                  const visibleUpdateError =
+                    pc.normalizedPlatform === 'linux' &&
+                    hasValidSemver &&
+                    !isLegacyLinuxVersion &&
+                    isLegacyLinuxError
+                      ? null
+                      : pc.updateError;
                   const pcInProgress =
                     remoteComputerBusyId === pc.id ||
                     pc.updateState === 'downloading' ||
@@ -3471,12 +3501,12 @@ export const UpdatesAboutSettingsPanel: React.FC = () => {
                           ? ` · ${pc.updateState}${pc.updateProgress > 0 ? ` ${pc.updateProgress}%` : ''}`
                           : ''}
                       </div>
-                      {needsManualLinuxUpdate && pcCanUpdate ? (
+                      {needsManualLinuxUpdate && (pcCanUpdate || isLegacyLinuxError) ? (
                         <div className="text-[10.5px] text-amber-600 dark:text-amber-400">
                           {manualLinuxHint}
                         </div>
-                      ) : pc.updateError ? (
-                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{pc.updateError}</div>
+                      ) : visibleUpdateError ? (
+                        <div className="text-[10.5px] text-[var(--rok-danger)] truncate">{visibleUpdateError}</div>
                       ) : null}
                     </div>
                     <button
