@@ -58,6 +58,14 @@ const MAX_MEDIA_ATTACHMENTS = 6;
 const MAX_TOTAL_ATTACHMENTS = 20;
 const VIDEO_EXT = /\.(mp4|mov|webm|mkv|avi|m4v|mpeg|mpg|ogv)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|svg|heic|ico)$/i;
+const BUILTIN_ADVISOR_BUTTONS = [
+  { id: 'advisor-rewrite', kind: 'advisor', label: 'Rewrite', strategy: 'rewrite' },
+  { id: 'advisor-options', kind: 'advisor', label: 'Options', strategy: 'options' },
+  { id: 'advisor-explain', kind: 'advisor', label: 'Explain', strategy: 'explain' },
+  { id: 'advisor-review', kind: 'advisor', label: 'Review', strategy: 'review' },
+  { id: 'advisor-plan', kind: 'advisor', label: 'Plan', strategy: 'plan' },
+] as const;
+const BUILTIN_SHORTCUTS = ['Summarize', 'Run checks', 'Next steps', 'Explain simply', 'Find risks', 'Draft reply', 'List actions', 'Make concise'];
 
 export interface ComposerEmojiShortcode {
   code: string;
@@ -502,12 +510,35 @@ export const Composer: React.FC<ComposerProps> = ({
   const [suggestionsShimmerVisible, setSuggestionsShimmerVisible] = useState(false);
   const [suggestionsDismissed, setSuggestionsDismissed] = useState(false);
   const [suggestionsSuppressed, setSuggestionsSuppressed] = useState(false);
+  const [advisorEnabled, setAdvisorEnabled] = useState(false);
+  const [advisorLoading, setAdvisorLoading] = useState(false);
+  const [advisorResult, setAdvisorResult] = useState<{ summary?: string; draft?: string; highRisk?: boolean } | null>(null);
+  const [advisorButtons, setAdvisorButtons] = useState<Array<{ id: string; kind?: string; label?: string; text?: string; refId?: string; prompt?: string; placement?: string; enabled?: boolean }>>([]);
+  const [shortcutClickMode, setShortcutClickMode] = useState<'insert' | 'send'>('insert');
   const suppressNextFocusRestoreRef = useRef(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const { runtime: pluginRuntime } = usePluginRuntime(agent.id);
   const [legacyPluginCommands, setLegacyPluginCommands] = useState<
     Array<{ cmd: string; desc: string; pluginId?: string; actionId?: string; insertText?: string }>
   >([]);
+
+  useEffect(() => {
+    void api.getSuggestionsSettings().then((settings) => {
+      setAdvisorEnabled(settings.advisorEnhancedEnabled === true);
+      setShortcutClickMode(settings.shortcutClickMode === 'send' ? 'send' : 'insert');
+      const raw = settings.advisorConfig && typeof settings.advisorConfig === 'object' ? (settings.advisorConfig as { buttons?: unknown }).buttons : [];
+      setAdvisorButtons(Array.isArray(raw) ? raw.filter((b): b is { id: string; kind?: string; label?: string; text?: string; refId?: string; prompt?: string; placement?: string; enabled?: boolean } => Boolean(b && typeof b === 'object' && typeof (b as { id?: unknown }).id === 'string' && ((b as { kind?: string }).kind ?? 'shortcut') === 'shortcut' && (b as { enabled?: boolean }).enabled !== false && (b as { placement?: string }).placement !== 'hidden')).slice(0, 8) : []);
+    }).catch(() => { setAdvisorEnabled(false); setAdvisorButtons([]); });
+  }, [agent.id]);
+
+  const runAdvisor = useCallback((strategy = 'Review and improve the current draft') => {
+    if (!advisorEnabled || advisorLoading) return;
+    setAdvisorLoading(true);
+    void api.getEnhancedSuggestions({ agentId: agent.id, strategy, draft: draft.text })
+      .then((result) => setAdvisorResult(result))
+      .catch(() => setAdvisorResult(null))
+      .finally(() => setAdvisorLoading(false));
+  }, [advisorEnabled, advisorLoading, agent.id, draft.text]);
 
   const isRunning = agent.isRunning || agent.isComposingMessage;
   const hasUploading = draft.attachments.some((a) => a.status === 'uploading');
@@ -1619,17 +1650,30 @@ export const Composer: React.FC<ComposerProps> = ({
       }`}
     >
       {/* Zero-jitter floating overlays anchored above composer (position: absolute; bottom: 100%) */}
-      {(showSuggestionsBar || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
+      {(showSuggestionsBar || advisorEnabled || advisorResult || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
         <div
           style={{ position: 'absolute', bottom: '100%' }}
           className="left-4 right-4 sm:left-6 sm:right-6 pb-2 z-30 flex flex-col gap-2 pointer-events-none"
         >
           {/* Suggestions bar (desktop wheel/drag/chevron horizontal scroll + monochrome pills) */}
-          {showSuggestionsBar && (
+          {(showSuggestionsBar || advisorEnabled) && (
             <div
               data-testid="suggestions-bar"
               className="rok-composer-overlay pointer-events-auto relative flex items-center gap-1.5 min-h-[28px] bg-gradient-to-t from-[var(--rok-bg-paper)] from-65% via-[var(--rok-bg-paper)]/95 to-transparent pt-2.5 pb-2 -mb-2 -mx-2 px-2"
             >
+              {advisorEnabled && BUILTIN_ADVISOR_BUTTONS.map((button) => (
+                <button key={button.id} type="button" data-testid={`advisor-button-${button.strategy}`} onClick={() => runAdvisor(button.strategy)} disabled={advisorLoading || (!draft.text.trim() && ['rewrite', 'options', 'explain'].includes(button.strategy))}
+                  className="h-[26px] px-2 rounded-full border border-[var(--rok-border-subtle)] text-[12px] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] shrink-0">
+                  {button.label}
+                </button>
+              ))}
+              {advisorEnabled && (advisorButtons.length ? advisorButtons : BUILTIN_SHORTCUTS.map((text, i) => ({ id: `builtin-shortcut-${i}`, kind: 'shortcut', label: text, text }))).map((button) => (
+                <button key={button.id} type="button" data-testid={`advisor-shortcut-${button.id}`} onClick={() => { const shortcut = button as { text?: string; prompt?: string; label?: string };
+                    const text = shortcut.text || shortcut.prompt || shortcut.label || ''; if (!text) return; const nextText = draft.text.length > 0 ? `${draft.text}\n${text}` : text; setDraftText(agent.id, nextText); if (shortcutClickMode === 'send' && !hasUploading) queueMicrotask(() => { recordRecentSent(agent.id, nextText); void sendMessage(agent.id); }); }}
+                  className="h-[26px] px-2 rounded-full border border-[var(--rok-border-subtle)] text-[12px] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] shrink-0">
+                  {button.label || button.text}
+                </button>
+              ))}
               {suggestionsOverflow.left && (
                 <button
                   type="button"
@@ -1791,6 +1835,14 @@ export const Composer: React.FC<ComposerProps> = ({
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            </div>
+          )}
+
+          {advisorResult && (
+            <div data-testid="advisor-result" className="rok-composer-overlay pointer-events-auto rounded-xl border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] p-3 text-sm shadow-lg">
+              <div className="mb-2 whitespace-pre-wrap">{advisorResult.summary || advisorResult.draft}</div>
+              {advisorResult.highRisk && <div className="mb-2 text-amber-600">High-risk action requires confirmation; nothing was sent.</div>}
+              {advisorResult.draft && <button type="button" onClick={() => { setDraftText(agent.id, advisorResult.draft ?? ''); setAdvisorResult(null); }} className="px-2 py-1 rounded border">Use draft</button>}
             </div>
           )}
 

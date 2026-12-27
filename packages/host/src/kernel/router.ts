@@ -1213,7 +1213,7 @@ export class ModelRouter {
 
   snapshotRoute(agentId: string, scenario?: ScenarioKey): TurnRouteSnapshot {
     const { config, revision } = this.db.getModelConfigRow();
-    const scRoute = scenario ? config.scenarioRoutes?.[scenario] : undefined;
+    const scRoute = scenario ? (config.scenarioRoutes?.[scenario] ?? (scenario === 'suggestionsEnhanced' ? config.scenarioRoutes?.suggestions : undefined)) : undefined;
     const baseRoute = config.botRoutes?.[agentId] ?? config.defaultRoute;
     const route = scRoute
       ? {
@@ -1252,7 +1252,7 @@ export class ModelRouter {
     let supportedGenerationMethods: string[] | undefined;
 
     if (opts?.scenario) {
-      const scRoute = config.scenarioRoutes?.[opts.scenario];
+      const scRoute = config.scenarioRoutes?.[opts.scenario] ?? (opts.scenario === 'suggestionsEnhanced' ? config.scenarioRoutes?.suggestions : undefined);
       if (!scRoute?.profileId) return null;
       const profile = config.profiles.find((p) => p.id === scRoute.profileId);
       if (!profile) return null;

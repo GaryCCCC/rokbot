@@ -117,6 +117,7 @@ import {
   WorkflowSummarySchema,
   type WorkflowSummary,
 } from '../schemas/features.js';
+import type { AdvisorResultView } from '../schemas/advisor.js';
 import {
   type CreateSecretRequest,
   ListSecretsResponseSchema,
@@ -1035,6 +1036,16 @@ export class HostHttpClient {
       ...options,
       body,
       schema: SuggestionsResponseSchema,
+    });
+  }
+
+  getEnhancedSuggestions(
+    body: { agentId: string; strategy: string },
+    options?: RequestOptions,
+  ): Promise<AdvisorResultView> {
+    return this.request('POST', '/local/suggestions/enhanced', {
+      ...options,
+      body,
     });
   }
 

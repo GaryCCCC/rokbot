@@ -115,6 +115,7 @@ import type {
   SkillsListResponse,
   SuggestionsResponse,
   SuggestionsSettings,
+  AdvisorResultView,
   TaskMutateRequest,
   TaskProgressOverviewResponse,
   TemplateDetailResponse,
@@ -2285,6 +2286,11 @@ export class RokBotApi {
       return { ...data, updatedAt: normalizeSuggestionUpdatedAt(data.updatedAt) };
     }
     return data as SuggestionsResponse;
+  }
+
+  async getEnhancedSuggestions(body: { agentId: string; strategy: string; draft?: string }): Promise<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean; highRisk?: boolean }> {
+    const r = await this.transport.request<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean }>({ method: 'POST', path: '/local/suggestions/enhanced', body });
+    return r.data;
   }
 
   async getInlineCompletion(

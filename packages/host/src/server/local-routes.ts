@@ -13,6 +13,10 @@ import {
   type NotificationSound,
   type RouteFallback,
   type TolerantTranscriptEntry,
+  DEFAULT_ADVISOR_CONFIG,
+  buildAdvisorPrompt,
+  parseAdvisorResult,
+  type AdvisorConfig,
 } from '@rokbot/protocol';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
@@ -194,6 +198,7 @@ const DEFAULT_SUGGESTIONS_SETTINGS = {
     { id: 'qp-1', text: 'Summarize our status' },
     { id: 'qp-2', text: 'Run checks and report' },
   ],
+  advisor: DEFAULT_ADVISOR_CONFIG,
 };
 
 interface SuggestionsCacheEntry {
@@ -203,6 +208,13 @@ interface SuggestionsCacheEntry {
 
 const suggestionsMemoryCache = new Map<string, SuggestionsCacheEntry>();
 const passwordFailureTracker = new Map<string, { count: number; resetAtMs: number }>();
+
+function normalizeAdvisorConfig(raw: unknown): AdvisorConfig {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_ADVISOR_CONFIG, advisorConfig: { ...DEFAULT_ADVISOR_CONFIG.advisorConfig } };
+  const value = raw as Record<string, unknown>;
+  const nested = value.advisorConfig && typeof value.advisorConfig === 'object' ? value.advisorConfig : value;
+  return { ...DEFAULT_ADVISOR_CONFIG, ...value, advisorConfig: { ...DEFAULT_ADVISOR_CONFIG.advisorConfig, ...(nested as Record<string, unknown>) } } as AdvisorConfig;
+}
 
 const DEFAULT_PROACTIVE_DEFAULTS = {
   enabled: true,
@@ -234,6 +246,7 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
   learningEnabled: boolean;
   localCompletionEnabled: boolean;
   quickPhrases: { id: string; text: string }[];
+  advisor: AdvisorConfig;
   updatedAt: string | null;
 } {
   const scope = `suggestions:${userId}`;
@@ -250,6 +263,7 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     return {
       ...DEFAULT_SUGGESTIONS_SETTINGS,
       quickPhrases: DEFAULT_SUGGESTIONS_SETTINGS.quickPhrases.map((p) => ({ ...p })),
+      advisor: normalizeAdvisorConfig(DEFAULT_ADVISOR_CONFIG),
       updatedAt: null,
     };
   }
@@ -259,6 +273,12 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
         .filter((p) => p && typeof p.id === 'string' && typeof p.text === 'string' && p.text.trim())
         .map((p) => ({ id: String(p.id), text: String(p.text).trim() }))
     : [];
+  const advisor = normalizeAdvisorConfig(cur.advisor);
+  const existingShortcutTexts = new Set(advisor.advisorConfig.buttons.filter((b) => b.kind === 'shortcut').map((b) => b.text));
+  const migratedPhrases = phrases.filter((p) => !existingShortcutTexts.has(p.text)).slice(0, 8).map((p, i) => ({ id: p.id, kind: 'shortcut' as const, group: 'quickPhrases', label: p.text, placement: 'bar' as const, order: 100 + i, text: p.text, builtin: false, risk: 'low' as const, enabled: true }));
+  const migratedAdvisor = migratedPhrases.length
+    ? { ...advisor, advisorConfig: { ...advisor.advisorConfig, buttons: [...advisor.advisorConfig.buttons, ...migratedPhrases] } }
+    : advisor;
   return {
     enabled: cur.enabled !== false,
     aiEnabled: cur.aiEnabled !== false,
@@ -266,8 +286,16 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
     learningEnabled: cur.learningEnabled !== false,
     localCompletionEnabled: cur.localCompletionEnabled !== false,
     quickPhrases: phrases,
+    advisor: migratedAdvisor,
     updatedAt: typeof cur.updatedAt === 'string' ? cur.updatedAt : null,
   };
+}
+
+function buildSuggestionsModelMessages(lang: string, context: string, quotes: string[]) {
+  return [
+    { role: 'system' as const, content: `Generate 3 concise next-turn reply suggestions in three stages: (1) infer the user's immediate intent, (2) propose distinct useful next turns, (3) compress each to one concise user-voice sentence. Language: ${lang}. Return ONLY a JSON array of 3 strings; do not return assistant offers.` },
+    { role: 'user' as const, content: `Recent context:\n${context || '(new conversation)'}\nQuotes: ${quotes.join('; ')}` },
+  ];
 }
 
 function buildSmartSuggestions(
@@ -1020,6 +1048,55 @@ export async function handleLocalRoute(
     }
   }
 
+  /* ------------------------- Enhanced read-only advisor ------------------------- */
+  if (pathname === '/local/suggestions/enhanced' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'suggestions');
+    const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
+    const agentId = String(body.agentId ?? '');
+    if (!agentId) throw badRequest('agentId is required');
+    deps.auth.assertAgentAccess(auth, agentId);
+    const cfg = getUserSuggestionsSettings(deps.db, auth.user.id).advisor;
+    const advisorCfg = cfg.advisorConfig;
+    if (!cfg.advisorEnhancedEnabled) {
+      sendJson(res, 200, { enabled: false, summary: '', strategies: [], draft: '', draftHash: sha256Hex(''), contextMessageCount: 0, contextTruncated: false });
+      return true;
+    }
+    const strategy = typeof body.strategy === 'string' ? body.strategy.trim().slice(0, 500) : '';
+    if (!strategy) throw badRequest('strategy is required');
+    const tail = deps.db.getTranscriptTail(agentId, undefined, advisorCfg.maxContextEntries + 1).entries;
+    const contextEntries = tail.filter((entry) => (entry.kind === 'message' || entry.kind === 'send-message') && (entry as { role?: string }).role !== 'tool').map((entry) => {
+      const value = entry as { role?: string; content?: string; message?: { content?: string; text?: string } };
+      return { role: value.role === 'assistant' ? 'assistant' : 'user', content: value.content ?? value.message?.content ?? value.message?.text ?? '' };
+    }).filter((entry) => entry.content.trim());
+    const contextChars = contextEntries.reduce((n, e) => n + e.content.length, 0);
+    const draft = typeof body.draft === 'string' ? body.draft.slice(0, 4000) : '';
+    const contextTruncated = contextEntries.length > advisorCfg.maxContextEntries || contextChars > advisorCfg.maxContextChars;
+    const prompt = buildAdvisorPrompt({ protectedPrefix: 'RokBot advisor policy: preserve user control and never execute actions.', strategy: `${strategy}${draft ? `\nCurrent draft to review/rewrite:\n${draft}` : ''}`, context: contextEntries, maxContextEntries: advisorCfg.maxContextEntries, maxContextChars: advisorCfg.maxContextChars, style: cfg.advisorStrategyStyle });
+    const abort = new AbortController();
+    const timeout = setTimeout(() => abort.abort(), 25_000);
+    const onClose = () => abort.abort();
+    req.once('close', onClose);
+    const signal = abort.signal;
+    let raw = '';
+    try {
+      if (!deps.router.isDemoForced() && deps.router.hasRealConfiguredKey()) {
+        for await (const { event } of deps.router.streamWithFallback(agentId, { messages: [{ role: 'system', content: prompt }], signal }, 'suggestionsEnhanced')) {
+          if (event.type === 'text') raw += event.delta;
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof Error && error.name === 'AbortError')) throw error;
+    } finally {
+      clearTimeout(timeout);
+      req.off('close', onClose);
+    }
+    const result = parseAdvisorResult(stripThinkTagBlocks(raw));
+    if (!result.draft && draft) result.draft = draft;
+    const draftHash = sha256Hex(result.draft);
+    sendJson(res, 200, { ...result, draftHash, contextMessageCount: contextEntries.length, contextTruncated });
+    return true;
+  }
+
   /* ------------------------- 10-21. Suggestions ------------------------- */
   if (pathname === '/local/suggestions' && method === 'POST') {
     enforceMemberMediaQuota(deps.db, auth, 'suggestions');
@@ -1063,13 +1140,7 @@ export async function handleLocalRoute(
               for await (const { event } of deps.router.streamWithFallback(
                 agentId || 'main',
                 {
-                  messages: [
-                    {
-                      role: 'system',
-                      content: `Generate 3 concise next-turn reply suggestions written in the USER's voice (what the user might type next, NOT assistant offers). Language: ${lang}. Return ONLY a JSON array of 3 strings.`,
-                    },
-                    { role: 'user', content: `Recent context:\n${lastContextText || '(new conversation)'}\nQuotes: ${quotes.join('; ')}` },
-                  ],
+                  messages: buildSuggestionsModelMessages(lang, lastContextText, quotes),
                   signal: AbortSignal.timeout(4000),
                 },
                 'suggestions',
@@ -1125,13 +1196,7 @@ export async function handleLocalRoute(
             for await (const { event } of deps.router.streamWithFallback(
               agentId || 'main',
               {
-                messages: [
-                  {
-                    role: 'system',
-                    content: `Generate 3 concise next-turn reply suggestions written in the USER's voice (what the user might type next, NOT assistant offers). Language: ${lang}. Return ONLY a JSON array of 3 strings.`,
-                  },
-                  { role: 'user', content: `Recent context:\n${lastContextText || '(new conversation)'}\nQuotes: ${quotes.join('; ')}` },
-                ],
+                messages: buildSuggestionsModelMessages(lang, lastContextText, quotes),
                 signal: AbortSignal.timeout(4000),
               },
               'suggestions',
@@ -1296,7 +1361,7 @@ export async function handleLocalRoute(
     const scope = `suggestions:${auth.user.id}`;
     const cur = getUserSuggestionsSettings(deps.db, auth.user.id);
     if (method === 'GET') {
-      sendJson(res, 200, cur);
+      sendJson(res, 200, { ...cur, ...cur.advisor });
       return true;
     }
     const patch = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
@@ -1306,6 +1371,14 @@ export async function handleLocalRoute(
     if (typeof patch.completionEnabled === 'boolean') next.completionEnabled = patch.completionEnabled;
     if (typeof patch.learningEnabled === 'boolean') next.learningEnabled = patch.learningEnabled;
     if (typeof patch.localCompletionEnabled === 'boolean') next.localCompletionEnabled = patch.localCompletionEnabled;
+    if (typeof patch.advisorEnhancedEnabled === 'boolean') next.advisor.advisorEnhancedEnabled = patch.advisorEnhancedEnabled;
+    if (patch.advisorStrategyStyle === 'poteto' || patch.advisorStrategyStyle === 'engineering') next.advisor.advisorStrategyStyle = patch.advisorStrategyStyle;
+    if (patch.shortcutClickMode === 'insert' || patch.shortcutClickMode === 'send') next.advisor.shortcutClickMode = patch.shortcutClickMode;
+    if (patch.advisorConfig !== undefined) {
+      if (!patch.advisorConfig || typeof patch.advisorConfig !== 'object') throw badRequest('advisorConfig must be an object');
+      next.advisor = normalizeAdvisorConfig({ ...next.advisor, advisorConfig: { ...next.advisor.advisorConfig, ...(patch.advisorConfig as Record<string, unknown>) } });
+    }
+    if (patch.advisor !== undefined && patch.advisor && typeof patch.advisor === 'object') next.advisor = normalizeAdvisorConfig(patch.advisor);
     if (patch.quickPhrases !== undefined) {
       if (!Array.isArray(patch.quickPhrases)) throw badRequest('quickPhrases must be an array');
       if (patch.quickPhrases.length > 50) throw badRequest('quickPhrases max count is 50');
@@ -1323,10 +1396,13 @@ export async function handleLocalRoute(
         cleaned.push({ id, text });
       }
       next.quickPhrases = cleaned;
+      const knownTexts = new Set(next.advisor.advisorConfig.buttons.map((b) => b.text));
+      const migrated = cleaned.filter((p) => !knownTexts.has(p.text)).slice(0, 8).map((p, i) => ({ id: p.id, kind: 'shortcut' as const, group: 'quickPhrases', label: p.text, placement: 'bar' as const, order: 100 + i, text: p.text, builtin: false, risk: 'low' as const, enabled: true }));
+      if (migrated.length) next.advisor = { ...next.advisor, advisorConfig: { ...next.advisor.advisorConfig, buttons: [...next.advisor.advisorConfig.buttons, ...migrated] } };
     }
     next.updatedAt = new Date().toISOString();
     deps.db.setJsonScope(scope, next);
-    sendJson(res, 200, next);
+    sendJson(res, 200, { ...next, ...next.advisor });
     return true;
   }
 
