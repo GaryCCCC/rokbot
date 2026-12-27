@@ -34,26 +34,69 @@ describe('prompt advisor seams', () => {
     expect(DEFAULT_ADVISOR_STRATEGIES).toHaveLength(5);
     expect(DEFAULT_ADVISOR_BUTTONS).toHaveLength(13);
     expect(DEFAULT_ADVISOR_BUTTONS.filter((b) => b.kind === 'advisor').map((b) => b.label)).toEqual([
-      '打磨草稿',
-      '卡壳诊断',
+      '优化提示词',
+      '帮我问',
       '说人话',
-      '捋进度',
-      '挑刺把关',
+      '进度汇总',
+      '帮我挑刺',
     ]);
     expect(DEFAULT_ADVISOR_BUTTONS.filter((b) => b.kind === 'shortcut').map((b) => b.label)).toEqual([
-      'Grill Me',
-      '先对齐',
-      '先看极简方案',
-      '停下查前提',
-      '教明白我',
-      '要真证据',
+      '调查问卷',
+      '先确认',
+      '先出方案',
+      '换个思路',
+      '讲明白',
+      '给依据',
       '去 AI 味',
-      '复盘沉淀',
+      '总结经验',
     ]);
     for (const btn of DEFAULT_ADVISOR_BUTTONS) {
       expect(btn.label.toLowerCase()).not.toContain('interrogate');
       expect(btn.label.toLowerCase()).not.toContain('blast-radius');
     }
+  });
+
+  it('gently migrates previous built-in labels and icons while keeping user-renamed labels intact', () => {
+    const legacySaved = {
+      advisorEnhancedEnabled: true,
+      advisorConfig: {
+        ...DEFAULT_ADVISOR_CONFIG.advisorConfig,
+        strategies: DEFAULT_ADVISOR_STRATEGIES.map((s) =>
+          s.id === 'polish'
+            ? { ...s, name: '打磨草稿' }
+            : s.id === 'challenge'
+              ? { ...s, name: '挑刺前提' }
+              : s,
+        ),
+        buttons: DEFAULT_ADVISOR_BUTTONS.map((b) => {
+          if (b.id === 'advisor-polish') return { ...b, label: '我的定制润色', icon: '✨' };
+          if (b.id === 'advisor-stuck') return { ...b, label: '卡壳诊断', icon: '🧭' };
+          if (b.id === 'advisor-progress') return { ...b, label: '捋进度', icon: '📋' };
+          if (b.id === 'advisor-challenge') return { ...b, label: '挑刺前提', icon: '🛡' };
+          if (b.id === 'shortcut-grill-me') return { ...b, label: 'Grill Me', icon: '🔥' };
+          if (b.id === 'shortcut-minimal-plan') return { ...b, label: '先出蓝图', icon: '📐' };
+          if (b.id === 'shortcut-check-premise') return { ...b, label: '换个角度', icon: '🛑' };
+          if (b.id === 'shortcut-teach-me') return { ...b, label: '讲清楚', icon: '💡' };
+          if (b.id === 'shortcut-retro') return { ...b, label: '总结沉淀', icon: '🧠' };
+          return b;
+        }),
+      },
+    };
+    const migrated = advisorDefaults(legacySaved);
+    const byId = new Map(migrated.advisorConfig.buttons.map((b) => [b.id, b]));
+    // User-renamed label preserved; built-in emoji icon gently upgraded to Lucide key
+    expect(byId.get('advisor-polish')?.label).toBe('我的定制润色');
+    expect(byId.get('advisor-polish')?.icon).toBe('sparkles');
+    // Unchanged legacy default labels migrated to new defaults
+    expect(byId.get('advisor-stuck')?.label).toBe('帮我问');
+    expect(byId.get('advisor-progress')?.label).toBe('进度汇总');
+    expect(byId.get('advisor-challenge')?.label).toBe('帮我挑刺');
+    expect(byId.get('shortcut-grill-me')?.label).toBe('调查问卷');
+    expect(byId.get('shortcut-minimal-plan')?.label).toBe('先出方案');
+    expect(byId.get('shortcut-check-premise')?.label).toBe('换个思路');
+    expect(byId.get('shortcut-teach-me')?.label).toBe('讲明白');
+    expect(byId.get('shortcut-retro')?.label).toBe('总结经验');
+    expect(migrated.advisorConfig.strategies.find((s) => s.id === 'challenge')?.name).toBe('帮我挑刺');
   });
 
   it('requires draft only for 打磨草稿 and not 卡壳诊断/说人话', () => {

@@ -104,18 +104,22 @@ describe('PromptAdvisorToolbar (M2)', () => {
     );
 
     const toolbar = screen.getByTestId('advisor-toolbar');
-    expect(toolbar.textContent).toContain('打磨草稿');
-    expect(toolbar.textContent).toContain('卡壳诊断');
+    expect(toolbar.textContent).toContain('优化提示词');
+    expect(toolbar.textContent).toContain('帮我问');
     expect(toolbar.textContent).toContain('说人话');
-    expect(toolbar.textContent).toContain('更多参谋');
-    expect(toolbar.textContent).toContain('Grill Me');
-    expect(toolbar.textContent).toContain('先对齐');
-    expect(toolbar.textContent).toContain('要真证据');
-    expect(toolbar.textContent).toContain('快捷指令');
+    expect(toolbar.textContent).toContain('更多');
+    expect(toolbar.textContent).toContain('调查问卷');
+    expect(toolbar.textContent).toContain('先确认');
+    expect(toolbar.textContent).toContain('给依据');
+    expect(toolbar.textContent).toContain('常用');
     expect(toolbar.textContent?.toLowerCase()).not.toContain('interrogate');
     expect(toolbar.textContent?.toLowerCase()).not.toContain('blast-radius');
 
-    // Empty draft disables only 打磨草稿, NOT 卡壳诊断 or 说人话
+    // Uses Lucide line icons instead of raw emoji
+    expect(toolbar.querySelector('[data-advisor-icon="sparkles"]')).not.toBeNull();
+    expect(toolbar.querySelector('[data-advisor-icon="compass"]')).not.toBeNull();
+
+    // Empty draft disables only 优化提示词, NOT 帮我问 or 说人话
     expect(screen.getByTestId('advisor-btn-advisor-polish')).toBeDisabled();
     expect(screen.getByTestId('advisor-btn-advisor-stuck')).not.toBeDisabled();
     expect(screen.getByTestId('advisor-btn-advisor-plain')).not.toBeDisabled();
@@ -123,8 +127,8 @@ describe('PromptAdvisorToolbar (M2)', () => {
     // More advisors menu
     fireEvent.click(screen.getByTestId('advisor-more-menu-btn'));
     const moreMenu = screen.getByTestId('advisor-more-menu');
-    expect(moreMenu.textContent).toContain('捋进度');
-    expect(moreMenu.textContent).toContain('挑刺把关');
+    expect(moreMenu.textContent).toContain('进度汇总');
+    expect(moreMenu.textContent).toContain('帮我挑刺');
     expect(screen.getByTestId('advisor-btn-advisor-progress')).not.toBeDisabled();
     expect(screen.getByTestId('advisor-btn-advisor-challenge')).not.toBeDisabled();
 
@@ -132,13 +136,13 @@ describe('PromptAdvisorToolbar (M2)', () => {
     fireEvent.click(screen.getByTestId('shortcut-menu-btn'));
     const shortcutMenu = screen.getByTestId('shortcut-menu');
     expect(shortcutMenu.textContent).toContain('理解与对齐');
-    expect(shortcutMenu.textContent).toContain('先看极简方案');
+    expect(shortcutMenu.textContent).toContain('先出方案');
     expect(shortcutMenu.textContent).toContain('纠偏与理解');
-    expect(shortcutMenu.textContent).toContain('停下查前提');
-    expect(shortcutMenu.textContent).toContain('教明白我');
+    expect(shortcutMenu.textContent).toContain('换个思路');
+    expect(shortcutMenu.textContent).toContain('讲明白');
     expect(shortcutMenu.textContent).toContain('验收与沉淀');
     expect(shortcutMenu.textContent).toContain('去 AI 味');
-    expect(shortcutMenu.textContent).toContain('复盘沉淀');
+    expect(shortcutMenu.textContent).toContain('总结经验');
   });
 
   it('supports data-driven placement (hidden/bar/menu) and order', () => {
@@ -200,10 +204,55 @@ describe('PromptAdvisorToolbar (M2)', () => {
     fireEvent.click(screen.getByTestId('shortcut-compact-trigger'));
     const shortcutMenu = screen.getByTestId('shortcut-compact-menu');
     expect(shortcutMenu).toBeInTheDocument();
-    expect(shortcutMenu.textContent).toContain('复盘沉淀');
+    expect(shortcutMenu.textContent).toContain('总结经验');
 
     fireEvent.mouseDown(screen.getByTestId('outside-area'));
     expect(screen.queryByTestId('shortcut-compact-menu')).toBeNull();
+  });
+
+  it('clamps compact shortcut menu within 390px viewport bounds and maps legacy emoji icons to Lucide', () => {
+    const origInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    const legacyEmojiButtons = DEFAULT_ADVISOR_BUTTONS.map((b) =>
+      b.id === 'advisor-polish'
+        ? { ...b, icon: '✨' }
+        : b.id === 'shortcut-grill-me'
+          ? { ...b, icon: 'QA' }
+          : b,
+    );
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === 'shortcut-compact-menu') {
+        return { left: 239, right: 449, top: 400, bottom: 700, width: 210, height: 300, x: 239, y: 400, toJSON: () => ({}) } as DOMRect;
+      }
+      return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      render(
+        <PromptAdvisorToolbar
+          buttons={legacyEmojiButtons}
+          strategies={DEFAULT_ADVISOR_STRATEGIES}
+          draftText=""
+          loading={false}
+          compact={true}
+          onRunAdvisor={vi.fn()}
+          onTriggerShortcut={vi.fn()}
+        />,
+      );
+
+      // Legacy emoji '✨' maps to Lucide sparkles; custom text 'QA' renders as custom span
+      fireEvent.click(screen.getByTestId('advisor-compact-trigger'));
+      expect(screen.getByTestId('advisor-compact-menu').querySelector('[data-advisor-icon="sparkles"]')).not.toBeNull();
+
+      // Open compact shortcut menu -> clamped left by 390 - 8 - 449 = -67px so right <= 382
+      fireEvent.click(screen.getByTestId('shortcut-compact-trigger'));
+      const menu = screen.getByTestId('shortcut-compact-menu');
+      expect(menu.style.transform).toBe('translateX(-67px)');
+      expect(menu.querySelector('[data-advisor-custom-icon="true"]')?.textContent).toBe('QA');
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+    }
   });
 
   it('dynamically collapses to compact pills on wide-bar overflow and expands back when space permits', async () => {

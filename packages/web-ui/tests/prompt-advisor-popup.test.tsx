@@ -134,7 +134,7 @@ afterEach(() => {
 });
 
 describe('PromptAdvisorPopup & Safety (M3)', () => {
-  it('renders rewrite template with editable textarea, collapsible diff, truncation meta, no direct-send, and one-click undo', async () => {
+  it('renders rewrite template with auto-grow textarea, collapsible diff, truncation meta, direct-send, and normal-flow undo', async () => {
     const agent = makeAgent('bot-a', 'BotA');
     useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
     useChatStore.getState().setDraftText(agent.id, '帮我看看这个接口');
@@ -156,10 +156,9 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
     await waitFor(() => expect(screen.getByTestId('advisor-template-rewrite')).toBeInTheDocument());
 
-    // Truncation metadata badge
+    // Truncation metadata badge & direct-send button present
     expect(screen.getByTestId('advisor-context-meta').textContent).toContain('基于最近 10 条对话');
-    // No direct-send action inside popup
-    expect(screen.getByTestId('advisor-popup').textContent).not.toContain('直接发送');
+    expect(screen.getByTestId('advisor-direct-send-btn')).toBeInTheDocument();
 
     // Collapsible original & changes
     expect(screen.queryByTestId('advisor-rewrite-diff-body')).toBeNull();
@@ -172,13 +171,16 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     const textarea = screen.getByTestId('advisor-rewrite-textarea') as HTMLTextAreaElement;
     fireEvent.change(textarea, { target: { value: `${textarea.value} 谢谢` } });
 
-    // Replace draft -> closes popup, updates draft, and shows one-click undo
+    // Replace draft -> closes popup, updates draft, and shows normal-flow undo banner (not inside absolute bottom:100% overlay)
     fireEvent.click(screen.getByTestId('advisor-replace-draft-btn'));
     expect(screen.queryByTestId('advisor-popup')).toBeNull();
     expect(useChatStore.getState().draftByAgent[agent.id]?.text).toContain('谢谢');
 
+    const undoBanner = screen.getByTestId('advisor-undo-banner');
+    expect(undoBanner).toBeInTheDocument();
+    expect(undoBanner.closest('[style*="bottom: 100%"]')).toBeNull();
+
     // One-click undo restores exact original draft
-    expect(screen.getByTestId('advisor-undo-banner')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('advisor-undo-btn'));
     expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('帮我看看这个接口');
     expect(screen.queryByTestId('advisor-undo-banner')).toBeNull();
@@ -228,7 +230,7 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     );
   });
 
-  it('renders explain template and shows 填入草稿 only when suggestedFollowUp is present', async () => {
+  it('renders explain template with header copy (no bottom close footer) and follow-up fill + direct-send only when present', async () => {
     const agent = makeAgent('bot-a', 'BotA');
     useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
 
@@ -244,14 +246,17 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     render(<Composer agent={agent} />);
     await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
 
-    // Without suggestedFollowUp -> no 填入草稿 button
+    // Without suggestedFollowUp -> header copy present, NO bottom close footer, NO direct-send on summary body
     fireEvent.click(screen.getByTestId('advisor-btn-advisor-plain'));
     await waitFor(() => expect(screen.getByTestId('advisor-template-explain')).toBeInTheDocument());
+    expect(screen.getByTestId('advisor-copy-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('advisor-explain-close-btn')).toBeNull();
     expect(screen.queryByTestId('advisor-followup-fill-btn')).toBeNull();
+    expect(screen.queryByTestId('advisor-followup-send-btn')).toBeNull();
     expect(screen.getByTestId('advisor-popup').textContent).not.toContain('直接发送');
-    fireEvent.click(screen.getByTestId('advisor-explain-close-btn'));
+    fireEvent.click(screen.getByTestId('advisor-close-btn'));
 
-    // With suggestedFollowUp -> 填入草稿 appears and fills draft
+    // With suggestedFollowUp -> both 填入草稿 and 直接发送 appear on the follow-up row
     adviseSpy.mockResolvedValueOnce(
       makeBaseResult({
         template: 'explain',
@@ -262,8 +267,95 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     );
     fireEvent.click(screen.getByTestId('advisor-btn-advisor-plain'));
     await waitFor(() => expect(screen.getByTestId('advisor-followup-fill-btn')).toBeInTheDocument());
+    expect(screen.getByTestId('advisor-followup-send-btn')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('advisor-followup-fill-btn'));
     expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('请告诉我保留旧接口会多花多少成本？');
+  });
+
+  it('supports direct-send on rewrite (clears main draft), options (sends option only without concatenating), explain follow-up, and enforces mismatch/uploading guards', async () => {
+    const botA = makeAgent('bot-a', 'BotA');
+    const botB = makeAgent('bot-b', 'BotB');
+    useRosterStore.setState({ agents: [botA, botB], selectedAgentId: botA.id });
+    useChatStore.getState().setDraftText(botA.id, '旧的粗糙草稿');
+
+    const sendSpy = vi.spyOn(useChatStore.getState(), 'sendMessage').mockResolvedValue();
+    const onBeforeSend = vi.fn();
+    const onSent = vi.fn();
+    const adviseSpy = vi.spyOn(api, 'advisePrompt');
+
+    const { rerender } = render(
+      <Composer agent={botA} onBeforeSend={onBeforeSend} onSent={onSent} />,
+    );
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    // 1. Rewrite direct-send: sends editable text, clears old rough draft in main input, closes popup
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({ template: 'rewrite', summary: '已优化', draft: '优化后的完整提示词' }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
+    await waitFor(() => expect(screen.getByTestId('advisor-direct-send-btn')).toBeInTheDocument());
+    fireEvent.change(screen.getByTestId('advisor-rewrite-textarea'), {
+      target: { value: '优化后的完整提示词（已微调）' },
+    });
+    fireEvent.click(screen.getByTestId('advisor-direct-send-btn'));
+    expect(screen.queryByTestId('advisor-popup')).toBeNull();
+    expect(useChatStore.getState().draftByAgent[botA.id]?.text).toBe('');
+    expect(sendSpy).toHaveBeenCalledWith(botA.id, {
+      overrideText: '优化后的完整提示词（已微调）',
+      clearDraft: true,
+    });
+    expect(onBeforeSend).toHaveBeenCalledTimes(1);
+    expect(onSent).toHaveBeenCalledTimes(1);
+
+    // 2. Options direct-send: sends ONLY option prompt, never concatenates unsent main draft
+    act(() => {
+      useChatStore.getState().setDraftText(botA.id, '未发送的主输入框草稿');
+    });
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'options',
+        summary: '诊断完成',
+        options: [{ id: 'opt-a', label: '先查前提', prompt: '请先列出所有默认前提', rationale: '' }],
+      }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-stuck'));
+    await waitFor(() => expect(screen.getByTestId('advisor-option-send-opt-a')).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId('advisor-option-send-opt-a'));
+    expect(screen.queryByTestId('advisor-popup')).toBeNull();
+    expect(sendSpy).toHaveBeenCalledWith(botA.id, {
+      overrideText: '请先列出所有默认前提',
+      clearDraft: false,
+    });
+    expect(useChatStore.getState().draftByAgent[botA.id]?.text).toBe('未发送的主输入框草稿');
+
+    // 3. Guards: uploading attachment disables direct-send; switching bot disables direct-send
+    act(() => {
+      useChatStore.getState().addDraftAttachment(botA.id, {
+        id: 'att-up',
+        name: 'big.png',
+        mimeType: 'image/png',
+        size: 1000,
+        status: 'uploading',
+      });
+    });
+    adviseSpy.mockResolvedValueOnce(
+      makeBaseResult({
+        template: 'explain',
+        summary: '结论',
+        suggestedFollowUp: '下一步先验什么？',
+      }),
+    );
+    fireEvent.click(screen.getByTestId('advisor-btn-advisor-plain'));
+    await waitFor(() => expect(screen.getByTestId('advisor-followup-send-btn')).toBeInTheDocument());
+    expect(screen.getByTestId('advisor-followup-send-btn')).toBeDisabled();
+
+    // Remove uploading attachment -> enabled, then switch bot -> disabled again
+    act(() => {
+      useChatStore.getState().removeDraftAttachment(botA.id, 'att-up');
+    });
+    await waitFor(() => expect(screen.getByTestId('advisor-followup-send-btn')).not.toBeDisabled());
+    rerender(<Composer agent={botB} onBeforeSend={onBeforeSend} onSent={onSent} />);
+    expect(screen.getByTestId('advisor-followup-send-btn')).toBeDisabled();
   });
 
   it('guards against draftHash conflict instead of silently overwriting, offering overwrite/copy/cancel', async () => {
@@ -364,9 +456,10 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     render(<Composer agent={agent} />);
     await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
 
-    // Stop via AbortController
+    // Stop via AbortController + progress hint visible
     fireEvent.click(screen.getByTestId('advisor-btn-advisor-polish'));
     await waitFor(() => expect(screen.getByTestId('advisor-stop-btn')).toBeInTheDocument());
+    expect(screen.getByTestId('advisor-loading').textContent).toContain('正在结合最近上文思考… 通常需 5–12 秒');
     expect(capturedSignal?.aborted).toBe(false);
     fireEvent.click(screen.getByTestId('advisor-stop-btn'));
     expect(capturedSignal?.aborted).toBe(true);
@@ -532,5 +625,34 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     expect(retryBtn).toBeDisabled();
     fireEvent.click(retryBtn);
     expect(adviseSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('clears inline ghost completion and recomputes textarea height on programmatic shortcut/advisor writes', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    vi.spyOn(api, 'getInlineCompletion').mockResolvedValue({
+      enabled: true,
+      text: '帮我查',
+      completion: '一下日志',
+      source: 'model',
+      cached: false,
+      lang: 'zh-CN',
+    });
+
+    render(<Composer agent={agent} />);
+    await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
+
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement;
+    Object.defineProperty(textarea, 'scrollHeight', { configurable: true, value: 120 });
+    fireEvent.focus(textarea);
+    fireEvent.change(textarea, { target: { value: '帮我查' } });
+
+    // Wait for ghost completion to appear
+    await waitFor(() => expect(screen.getByText('一下日志')).toBeInTheDocument(), { timeout: 2000 });
+
+    // Clicking a shortcut programmatically inserts text, clears stale ghost completion, and recomputes textarea height
+    fireEvent.click(screen.getByTestId('shortcut-btn-shortcut-real-evidence'));
+    await waitFor(() => expect(screen.queryByText('一下日志')).toBeNull());
+    await waitFor(() => expect(textarea.style.height).toBe('120px'));
   });
 });

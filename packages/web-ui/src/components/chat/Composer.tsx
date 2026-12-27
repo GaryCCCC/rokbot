@@ -630,8 +630,10 @@ export const Composer: React.FC<ComposerProps> = ({
       const latestDraft = useChatStore.getState().draftByAgent[agent.id]?.text ?? draft.text;
       const binding = {
         agentId: agent.id,
+        buttonId: button.id,
+        icon: button.icon,
         strategyId: strategy.id,
-        strategyLabel: button.icon ? `${button.icon} ${button.label}` : button.label,
+        strategyLabel: button.label,
         template: strategy.resultView,
         originalDraft: latestDraft,
         originalDraftHash: hashAdvisorDraft(latestDraft),
@@ -681,6 +683,66 @@ export const Composer: React.FC<ComposerProps> = ({
     runAdvisor(advisorBinding.button, advisorBinding.strategy);
   }, [advisorBinding, runAdvisor]);
 
+  const isRunning = agent.isRunning || agent.isComposingMessage;
+  const hasUploading = draft.attachments.some((a) => a.status === 'uploading');
+  const canSend =
+    !hasUploading &&
+    (draft.text.trim().length > 0 || draft.attachments.some((a) => a.status === 'ready'));
+  const canDirectSend = !hasUploading && !dictating && !dictationTranscribing;
+
+  const syncMirrorScrollTop = useCallback(() => {
+    const el = textareaRef.current;
+    const overlay = mirrorOverlayRef.current;
+    const ghostEl = ghostOverlayRef.current;
+    if (el && overlay) {
+      overlay.scrollTop = el.scrollTop;
+    }
+    if (el && ghostEl) {
+      ghostEl.scrollTop = el.scrollTop;
+    }
+  }, []);
+
+  const prevTextMetricsRef = useRef<{ len: number; newlines: number }>({ len: 0, newlines: 0 });
+
+  const recomputeTextareaHeight = useCallback(
+    (nextText: string) => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = 'auto';
+      const nextHeight =
+        nextText.length === 0 ? Math.min(el.scrollHeight || 24, 240) : Math.min(el.scrollHeight, 240);
+      el.style.height = `${nextHeight}px`;
+      lastTextareaHeightRef.current = nextHeight;
+      let newlines = 0;
+      for (let i = 0; i < nextText.length; i += 1) {
+        if (nextText.charCodeAt(i) === 10) newlines += 1;
+      }
+      prevTextMetricsRef.current = { len: nextText.length, newlines };
+      const nextExpand = nextText.length > 0 && (newlines + 1 >= 4 || el.scrollHeight >= 96);
+      setShowExpandToggle((prev) => (prev === nextExpand ? prev : nextExpand));
+      syncMirrorScrollTop();
+    },
+    [syncMirrorScrollTop],
+  );
+
+  const writeProgrammaticDraft = useCallback(
+    (nextDraft: string) => {
+      completionAbortRef.current?.abort();
+      setGhostCompletion('');
+      setDismissedGhostForText(nextDraft);
+      setDraftText(agent.id, nextDraft);
+      requestAnimationFrame(() => {
+        recomputeTextareaHeight(nextDraft);
+        const el = textareaRef.current;
+        if (el) {
+          el.focus({ preventScroll: true });
+          el.setSelectionRange(nextDraft.length, nextDraft.length);
+        }
+      });
+    },
+    [agent.id, recomputeTextareaHeight, setDraftText],
+  );
+
   const applyAdvisorDraft = useCallback(
     (nextDraft: string, mode: 'replace' | 'fill' | 'append') => {
       if (!advisorBinding || advisorBinding.agentId !== agent.id) {
@@ -697,17 +759,46 @@ export const Composer: React.FC<ComposerProps> = ({
       } else {
         setAdvisorUndoSnapshot(null);
       }
-      setDraftText(agent.id, nextDraft);
       closeAdvisorPopup();
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus({ preventScroll: true });
-          el.setSelectionRange(nextDraft.length, nextDraft.length);
-        }
-      });
+      writeProgrammaticDraft(nextDraft);
     },
-    [advisorBinding, agent.id, closeAdvisorPopup, draft.text, pushToast, setDraftText],
+    [advisorBinding, agent.id, closeAdvisorPopup, draft.text, pushToast, writeProgrammaticDraft],
+  );
+
+  const handleAdvisorDirectSend = useCallback(
+    (text: string, opts: { clearMainDraft: boolean }) => {
+      if (!advisorBinding || advisorBinding.agentId !== agent.id) {
+        pushToast('已切换对话 Bot，为防止误发已阻止直接发送', 'warning');
+        return;
+      }
+      const trimmed = text.trim();
+      if (!trimmed || !canDirectSend) return;
+      completionAbortRef.current?.abort();
+      recordRecentSent(agent.id, trimmed);
+      setGhostCompletion('');
+      setDismissedGhostForText(null);
+      setAdvisorUndoSnapshot(null);
+      if (opts.clearMainDraft) {
+        setDraftText(agent.id, '');
+        requestAnimationFrame(() => recomputeTextareaHeight(''));
+      }
+      closeAdvisorPopup();
+      onBeforeSend?.();
+      void sendMessage(agent.id, { overrideText: trimmed, clearDraft: opts.clearMainDraft });
+      onSent?.();
+    },
+    [
+      advisorBinding,
+      agent.id,
+      canDirectSend,
+      closeAdvisorPopup,
+      onBeforeSend,
+      onSent,
+      pushToast,
+      recomputeTextareaHeight,
+      sendMessage,
+      setDraftText,
+    ],
   );
 
   const copyAdvisorText = useCallback(
@@ -721,14 +812,9 @@ export const Composer: React.FC<ComposerProps> = ({
     [pushToast],
   );
 
-  const isRunning = agent.isRunning || agent.isComposingMessage;
-  const hasUploading = draft.attachments.some((a) => a.status === 'uploading');
-  const canSend =
-    !hasUploading &&
-    (draft.text.trim().length > 0 || draft.attachments.some((a) => a.status === 'ready'));
-
   const handleSend = useCallback(() => {
     if (!canSend) return;
+    completionAbortRef.current?.abort();
     recordRecentSent(agent.id, draft.text);
     setGhostCompletion('');
     setDismissedGhostForText(null);
@@ -762,18 +848,6 @@ export const Composer: React.FC<ComposerProps> = ({
     const atEnd = pos === el.value.length && el.selectionEnd === el.value.length;
     setCaretAtEnd((prev) => (prev === atEnd ? prev : atEnd));
     if (!atEnd) setGhostCompletion((prev) => (prev === '' ? prev : ''));
-  }, []);
-
-  const syncMirrorScrollTop = useCallback(() => {
-    const el = textareaRef.current;
-    const overlay = mirrorOverlayRef.current;
-    const ghostEl = ghostOverlayRef.current;
-    if (el && overlay) {
-      overlay.scrollTop = el.scrollTop;
-    }
-    if (el && ghostEl) {
-      ghostEl.scrollTop = el.scrollTop;
-    }
   }, []);
 
   useEffect(() => {
@@ -845,7 +919,6 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   }, [fullscreenEditorOpen]);
 
-  const prevTextMetricsRef = useRef<{ len: number; newlines: number }>({ len: 0, newlines: 0 });
   // Auto-grow textarea up to 240px without forcing synchronous reflow on every single-line keystroke
   useLayoutEffect(() => {
     const el = textareaRef.current;
@@ -859,6 +932,7 @@ export const Composer: React.FC<ComposerProps> = ({
     const prevMetrics = prevTextMetricsRef.current;
     prevTextMetricsRef.current = { len, newlines };
     const shrank = len < prevMetrics.len || newlines < prevMetrics.newlines;
+    const bulkChanged = Math.abs(len - prevMetrics.len) > 1 || newlines !== prevMetrics.newlines;
     const prevHeight = lastTextareaHeightRef.current;
 
     if (len === 0) {
@@ -873,7 +947,7 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    if (shrank || prevHeight === null || el.scrollHeight > el.clientHeight) {
+    if (shrank || bulkChanged || prevHeight === null || el.scrollHeight > el.clientHeight) {
       const prevInline = el.style.height;
       el.style.height = 'auto';
       const nextHeight = Math.min(el.scrollHeight, 240);
@@ -1832,7 +1906,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }`}
     >
       {/* Zero-jitter floating overlays anchored above composer (position: absolute; bottom: 100%) */}
-      {(showSuggestionsBar || advisorEnabled || advisorBinding || (advisorUndoSnapshot && advisorUndoSnapshot.agentId === agent.id) || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
+      {(showSuggestionsBar || advisorEnabled || advisorBinding || mentionCandidates.length > 0 || slashCandidates.length > 0 || emojiCandidates.length > 0) && (
         <div
           style={{ position: 'absolute', bottom: '100%' }}
           className="left-4 right-4 sm:left-6 sm:right-6 pb-2 z-30 flex flex-col gap-2 pointer-events-none"
@@ -1845,49 +1919,14 @@ export const Composer: React.FC<ComposerProps> = ({
               loading={advisorLoading}
               error={advisorError}
               result={advisorResult}
+              canDirectSend={canDirectSend}
               onStop={stopAdvisor}
               onRetry={retryAdvisor}
               onClose={closeAdvisorPopup}
               onApplyDraft={applyAdvisorDraft}
+              onDirectSend={handleAdvisorDirectSend}
               onCopyText={copyAdvisorText}
             />
-          )}
-
-          {advisorUndoSnapshot && advisorUndoSnapshot.agentId === agent.id && !advisorBinding && (
-            <div
-              data-testid="advisor-undo-banner"
-              className="rok-composer-overlay pointer-events-auto self-start inline-flex items-center gap-2 rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] shadow-[0_6px_18px_rgba(0,0,0,0.1)] px-3 py-1 text-[12px] text-[var(--rok-text-secondary)]"
-            >
-              <span>已替换草稿</span>
-              <button
-                type="button"
-                data-testid="advisor-undo-btn"
-                onClick={() => {
-                  const prev = advisorUndoSnapshot.previousDraft;
-                  setDraftText(agent.id, prev);
-                  setAdvisorUndoSnapshot(null);
-                  requestAnimationFrame(() => {
-                    const el = textareaRef.current;
-                    if (el) {
-                      el.focus({ preventScroll: true });
-                      el.setSelectionRange(prev.length, prev.length);
-                    }
-                  });
-                }}
-                className="font-semibold text-[#1D6CE0] dark:text-[#7AB8FF] hover:underline cursor-pointer"
-              >
-                撤销回原稿
-              </button>
-              <button
-                type="button"
-                data-testid="advisor-undo-dismiss"
-                aria-label="忽略撤销提示"
-                onClick={() => setAdvisorUndoSnapshot(null)}
-                className="text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] cursor-pointer"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
           )}
 
           {/* Enhanced Prompt Advisor single-line toolbar OR basic suggestions bar */}
@@ -1905,18 +1944,13 @@ export const Composer: React.FC<ComposerProps> = ({
                 if (!text.trim()) return;
                 const latestDraft = useChatStore.getState().draftByAgent[agent.id]?.text ?? draft.text;
                 const nextText = applyShortcutTextToDraft(latestDraft, text);
-                setDraftText(agent.id, nextText);
-                requestAnimationFrame(() => {
-                  const el = textareaRef.current;
-                  if (el) {
-                    el.focus({ preventScroll: true });
-                    el.setSelectionRange(nextText.length, nextText.length);
-                  }
-                });
-                if (shortcutClickMode === 'send' && !hasUploading) {
+                writeProgrammaticDraft(nextText);
+                if (shortcutClickMode === 'send' && canDirectSend) {
                   queueMicrotask(() => {
                     recordRecentSent(agent.id, nextText);
+                    onBeforeSend?.();
                     void sendMessage(agent.id);
+                    onSent?.();
                   });
                 }
               }}
@@ -2363,8 +2397,41 @@ export const Composer: React.FC<ComposerProps> = ({
         className="mb-1.5"
       />
 
-      {/* Unified Sand frosted composer glass box (inline quote + staged attachments + input row) */}
+      {/* Unified Sand frosted composer glass box (inline undo + quote + staged attachments + input row) */}
       <div className="relative flex flex-col rounded-[24px] rok-glass bg-[var(--rok-bg-card)]/95 border border-[var(--rok-glass-stroke)] shadow-[var(--rok-shadow-composer)] rok-squircle">
+        {/* Normal-flow compact Undo strip at top of composer (never covers chat messages) */}
+        {advisorUndoSnapshot && advisorUndoSnapshot.agentId === agent.id && !advisorBinding && (
+          <div
+            data-testid="advisor-undo-banner"
+            className="mx-2.5 mt-2 mb-0.5 px-2.5 py-1 rounded-[10px] bg-[var(--rok-bg-surface-2)]/85 border border-[var(--rok-border-subtle)] flex items-center justify-between gap-2 text-[12px] text-[var(--rok-text-secondary)]"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span>已替换草稿</span>
+              <button
+                type="button"
+                data-testid="advisor-undo-btn"
+                onClick={() => {
+                  const prev = advisorUndoSnapshot.previousDraft;
+                  setAdvisorUndoSnapshot(null);
+                  writeProgrammaticDraft(prev);
+                }}
+                className="font-semibold text-[var(--rok-text-primary)] underline underline-offset-2 hover:opacity-80 cursor-pointer"
+              >
+                撤销回原稿
+              </button>
+            </div>
+            <button
+              type="button"
+              data-testid="advisor-undo-dismiss"
+              aria-label="忽略撤销提示"
+              onClick={() => setAdvisorUndoSnapshot(null)}
+              className="text-[var(--rok-text-muted)] hover:text-[var(--rok-text-primary)] cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Compact borderless inline Quote strip inside composer */}
         {draft.quote && (
           <div

@@ -26,6 +26,11 @@ import {
 } from '@rokbot/protocol';
 import { bi, type Lang } from '@/lib/i18n';
 import { RokBotSwitch } from '@/components/common/RokBotSwitch';
+import {
+  ADVISOR_ICON_PRESETS,
+  AdvisorIcon,
+  resolveCanonicalIconName,
+} from '@/components/chat/AdvisorIcon';
 import { api } from '@/transport';
 
 export interface AdvisorSettingsSectionProps {
@@ -94,7 +99,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
   const [addMode, setAddMode] = useState<'none' | 'advisor' | 'shortcut'>('none');
   const [newLabel, setNewLabel] = useState('');
   const [newIcon, setNewIcon] = useState('');
-  const [newGroup, setNewGroup] = useState('我的快捷指令');
+  const [newGroup, setNewGroup] = useState('常用');
   const [newPromptOrText, setNewPromptOrText] = useState('');
   const [newTemplate, setNewTemplate] = useState<AdvisorResultViewKind>('rewrite');
   const [newPlacement, setNewPlacement] = useState<'bar' | 'menu'>('menu');
@@ -227,7 +232,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
     setAddMode('none');
     setEditingId(btn.id);
     setEditLabel(btn.label);
-    setEditIcon(btn.icon ?? '');
+    setEditIcon(resolveCanonicalIconName(btn.icon, btn.id) ?? btn.icon ?? '');
     setEditGroup(btn.group ?? '');
     if (btn.kind === 'advisor') {
       const strat = (btn.refId ? strategyById.get(btn.refId) : undefined) ?? strategyById.get(btn.id);
@@ -308,7 +313,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               ...b,
               label: trimmedLabel,
               icon: editIcon.trim() || undefined,
-              group: editGroup.trim() || '我的快捷指令',
+              group: editGroup.trim() || '常用',
               text: trimmedText,
             }
           : b,
@@ -386,8 +391,8 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
     setEditingId(null);
     setAddMode(mode);
     setNewLabel('');
-    setNewIcon(mode === 'advisor' ? '🧩' : '⚡');
-    setNewGroup('我的快捷指令');
+    setNewIcon(mode === 'advisor' ? 'puzzle' : 'zap');
+    setNewGroup('常用');
     setNewPromptOrText('');
     setNewTemplate('rewrite');
     setNewPlacement('menu');
@@ -426,7 +431,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
         kind: 'advisor',
         group: '参谋',
         label,
-        icon: newIcon.trim() || '🧩',
+        icon: newIcon.trim() || 'puzzle',
         placement: newPlacement,
         order: advisorButtons.length,
         refId: stratId,
@@ -450,9 +455,9 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
       const newButton: AdvisorButton = {
         id: `shortcut-custom-${suffix}`,
         kind: 'shortcut',
-        group: newGroup.trim() || '我的快捷指令',
+        group: newGroup.trim() || '常用',
         label,
-        icon: newIcon.trim() || '⚡',
+        icon: newIcon.trim() || 'zap',
         placement: newPlacement,
         order: shortcutButtons.length,
         text: body,
@@ -542,6 +547,51 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
     [modelConfig],
   );
 
+  const inputClass =
+    'w-full h-8 px-2.5 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[12.5px] text-[var(--rok-text-primary)] outline-none focus:border-[var(--rok-border)] transition';
+  const textareaClass =
+    'w-full px-2.5 py-2 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[12.5px] leading-relaxed text-[var(--rok-text-primary)] outline-none focus:border-[var(--rok-border)] transition';
+  const secondaryBtnClass =
+    'h-7 px-2.5 rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium text-[var(--rok-text-primary)] inline-flex items-center gap-1 cursor-pointer transition disabled:opacity-45';
+  const iconBtnClass =
+    'w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] flex items-center justify-center text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] disabled:opacity-35 cursor-pointer transition';
+
+  const renderIconField = (
+    value: string,
+    onChange: (next: string) => void,
+    testId: string,
+    kind: 'advisor' | 'shortcut',
+    buttonId?: string,
+  ) => (
+    <div className="space-y-1">
+      <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
+        {bi('图标', 'Icon', lang)}
+      </span>
+      <div className="flex items-center gap-1.5">
+        <span className="w-8 h-8 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] flex items-center justify-center text-[var(--rok-text-secondary)] shrink-0">
+          <AdvisorIcon icon={value} buttonId={buttonId} kind={kind} className="w-4 h-4" />
+        </span>
+        <input
+          type="text"
+          data-testid={testId}
+          list={`advisor-icon-presets-${testId}`}
+          value={value}
+          maxLength={32}
+          placeholder={bi('选择图标名或输入字符', 'Icon name or custom', lang)}
+          onChange={(e) => onChange(e.target.value)}
+          className={inputClass}
+        />
+        <datalist id={`advisor-icon-presets-${testId}`}>
+          {ADVISOR_ICON_PRESETS.map((p) => (
+            <option key={p.name} value={p.name}>
+              {bi(p.labelZh, p.labelEn, lang)}
+            </option>
+          ))}
+        </datalist>
+      </div>
+    </div>
+  );
+
   const renderButtonRow = (btn: AdvisorButton, index: number, total: number) => {
     const isEditing = editingId === btn.id;
     const strat =
@@ -558,8 +608,15 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
       >
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="min-w-0 flex-1 flex items-center gap-1.5">
-            {btn.icon && <span className="text-sm shrink-0" aria-hidden="true">{btn.icon}</span>}
-            <span className="text-[13px] font-medium truncate">{btn.label}</span>
+            <AdvisorIcon
+              icon={btn.icon}
+              buttonId={btn.id}
+              kind={btn.kind}
+              className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+            />
+            <span className="text-[13px] font-medium truncate text-[var(--rok-text-primary)]">
+              {btn.label}
+            </span>
             {btn.kind === 'advisor' && strat && (
               <span className="text-[10.5px] px-1.5 py-0.5 rounded-full bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-muted)] shrink-0">
                 {strat.resultView}
@@ -571,7 +628,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               </span>
             )}
             {isBuiltin && (
-              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-[#EBF4FF] dark:bg-[#1D6CE0]/20 text-[#1D6CE0] dark:text-[#7AB8FF] shrink-0">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[var(--rok-text-muted)] shrink-0">
                 {bi('内置', 'Built-in', lang)}
               </span>
             )}
@@ -586,7 +643,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               onChange={(e) =>
                 handlePlacementChange(btn.id, e.target.value as 'bar' | 'menu' | 'hidden')
               }
-              className="h-7 px-2 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] text-[11.5px] text-[var(--rok-text-primary)] cursor-pointer"
+              className="h-7 px-2 rounded-[8px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[11.5px] text-[var(--rok-text-primary)] cursor-pointer outline-none"
             >
               {PLACEMENT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -601,7 +658,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               title={bi('上移', 'Move up', lang)}
               disabled={saving || index === 0}
               onClick={() => handleReorder(btn.kind, btn.id, 'up')}
-              className="w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] flex items-center justify-center text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] disabled:opacity-35 cursor-pointer"
+              className={iconBtnClass}
             >
               <ArrowUp className="w-3.5 h-3.5" />
             </button>
@@ -611,7 +668,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               title={bi('下移', 'Move down', lang)}
               disabled={saving || index === total - 1}
               onClick={() => handleReorder(btn.kind, btn.id, 'down')}
-              className="w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] flex items-center justify-center text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] disabled:opacity-35 cursor-pointer"
+              className={iconBtnClass}
             >
               <ArrowDown className="w-3.5 h-3.5" />
             </button>
@@ -620,7 +677,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               data-testid={`advisor-btn-edit-${btn.id}`}
               title={bi('编辑', 'Edit', lang)}
               onClick={() => (isEditing ? setEditingId(null) : startEditing(btn))}
-              className="w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] flex items-center justify-center text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] cursor-pointer"
+              className={iconBtnClass}
             >
               <Pencil className="w-3.5 h-3.5" />
             </button>
@@ -631,7 +688,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                 title={bi('恢复默认', 'Restore default', lang)}
                 disabled={saving}
                 onClick={() => handleRestoreBuiltin(btn)}
-                className="h-7 px-2 rounded-[8px] border border-[var(--rok-border-subtle)] text-[11px] font-medium text-[var(--rok-text-secondary)] hover:bg-[var(--rok-bg-surface-2)] inline-flex items-center gap-1 cursor-pointer"
+                className="h-7 px-2 rounded-[8px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] text-[11px] font-medium text-[var(--rok-text-secondary)] hover:text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] inline-flex items-center gap-1 cursor-pointer transition"
               >
                 <RotateCcw className="w-3 h-3" />
                 <span>{bi('恢复默认', 'Reset', lang)}</span>
@@ -643,7 +700,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               title={bi('删除', 'Delete', lang)}
               disabled={saving}
               onClick={() => handleDeleteButton(btn)}
-              className="w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] flex items-center justify-center text-red-600 dark:text-red-400 hover:bg-red-500/10 cursor-pointer"
+              className="w-7 h-7 rounded-[8px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] flex items-center justify-center text-[var(--rok-text-muted)] hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 cursor-pointer transition"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -652,7 +709,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
 
         {/* Preview line */}
         {!isEditing && (
-          <div className="text-[11.5px] text-[var(--rok-text-muted)] line-clamp-1 pl-0.5">
+          <div className="text-[11.5px] text-[var(--rok-text-muted)] line-clamp-1 pl-5">
             {btn.kind === 'advisor' ? strat?.prompt || btn.prompt : btn.text || btn.prompt}
           </div>
         )}
@@ -661,10 +718,10 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
         {isEditing && (
           <div
             data-testid={`advisor-edit-form-${btn.id}`}
-            className="rounded-[12px] border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)]/50 p-3 space-y-2.5"
+            className="rounded-[12px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/65 p-3 space-y-2.5"
           >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <label className="space-y-1 sm:col-span-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
                 <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
                   {bi('名称', 'Label', lang)}
                 </span>
@@ -674,22 +731,10 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                   value={editLabel}
                   maxLength={80}
                   onChange={(e) => setEditLabel(e.target.value)}
-                  className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
+                  className={inputClass}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
-                  {bi('图标 (Emoji)', 'Icon', lang)}
-                </span>
-                <input
-                  type="text"
-                  data-testid="advisor-edit-icon"
-                  value={editIcon}
-                  maxLength={16}
-                  onChange={(e) => setEditIcon(e.target.value)}
-                  className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
-                />
-              </label>
+              {renderIconField(editIcon, setEditIcon, 'advisor-edit-icon', btn.kind, btn.id)}
             </div>
 
             {btn.kind === 'advisor' ? (
@@ -702,7 +747,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                     data-testid="advisor-edit-template"
                     value={editTemplate}
                     onChange={(e) => setEditTemplate(e.target.value as AdvisorResultViewKind)}
-                    className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px]"
+                    className={inputClass}
                   >
                     {(['rewrite', 'options', 'explain'] as const).map((tpl) => (
                       <option key={tpl} value={tpl}>
@@ -721,14 +766,14 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                     maxLength={4000}
                     value={editPrompt}
                     onChange={(e) => setEditPrompt(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] leading-relaxed outline-none"
+                    className={textareaClass}
                   />
                 </label>
                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--rok-text-muted)]">
-                  <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#1D6CE0]" />
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]" />
                   <span>
                     {bi(
-                      '用户提示词会追加在受保护的只读系统层之后，无法覆盖只读/不自动发送安全规则。',
+                      '用户提示词会追加在受保护的只读系统层之后，无法覆盖只读/安全规则。',
                       'Appended after the protected read-only system layer; cannot override safety rules.',
                       lang,
                     )}
@@ -747,7 +792,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                     value={editGroup}
                     maxLength={64}
                     onChange={(e) => setEditGroup(e.target.value)}
-                    className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
+                    className={inputClass}
                   />
                 </label>
                 <label className="block space-y-1">
@@ -760,7 +805,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                     maxLength={2000}
                     value={editText}
                     onChange={(e) => setEditText(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] leading-relaxed outline-none"
+                    className={textareaClass}
                   />
                 </label>
               </>
@@ -771,7 +816,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                 type="button"
                 data-testid="advisor-edit-cancel"
                 onClick={() => setEditingId(null)}
-                className="h-7 px-3 rounded-full border border-[var(--rok-border)] text-[12px] font-medium cursor-pointer hover:bg-[var(--rok-bg-surface-2)]"
+                className={secondaryBtnClass}
               >
                 {bi('取消', 'Cancel', lang)}
               </button>
@@ -780,7 +825,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                 data-testid="advisor-edit-save"
                 disabled={saving}
                 onClick={() => handleSaveEdit(btn)}
-                className="h-7 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
+                className="h-7 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
               >
                 {bi('保存', 'Save', lang)}
               </button>
@@ -800,14 +845,14 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
       {/* Header + Master Toggle */}
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-sm font-semibold">
-            <Sparkles className="w-4 h-4 text-[#1D6CE0] shrink-0" />
+          <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--rok-text-primary)]">
+            <Sparkles className="w-4 h-4 text-[var(--rok-text-secondary)] shrink-0" strokeWidth={1.85} />
             <span>{bi('参谋增强模式', 'Prompt Advisor (Enhanced)', lang)}</span>
           </div>
           <div className="text-xs text-[var(--rok-text-muted)] mt-0.5">
             {bi(
-              '开启后输入框上方变为单行参谋 + 快捷指令工具栏，只生成草稿、绝不自动发送；关闭则保持基础建议模式。',
-              'Single-line advisor & shortcuts toolbar above the composer. Draft-only; never auto-sends.',
+              '开启后输入框上方变为单行参谋 + 常用指令工具栏，只读分析上下文，不会自动发送；关闭则保持基础建议模式。',
+              'Single-line advisor & shortcuts toolbar above the composer. Read-only context analysis; never auto-sends.',
               lang,
             )}
           </div>
@@ -828,7 +873,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
           {/* 1. suggestionsEnhanced Model Picker */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="min-w-0">
-              <div className="text-[13px] font-medium">
+              <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
                 {bi('参谋模型（suggestionsEnhanced）', 'Advisor Model (suggestionsEnhanced)', lang)}
               </div>
               <div className="text-[11.5px] text-[var(--rok-text-muted)]">
@@ -845,7 +890,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               value={currentModelProfileId}
               disabled={!canConfigureModel || savingModel || !modelConfig}
               onChange={(e) => void handleModelChange(e.target.value)}
-              className="h-8 px-2.5 rounded-[10px] border border-[var(--rok-border)] bg-[var(--rok-bg-paper)] text-[12px] min-w-[200px] max-w-full cursor-pointer disabled:opacity-50"
+              className="h-8 px-2.5 rounded-[10px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)]/70 text-[12px] text-[var(--rok-text-primary)] min-w-[200px] max-w-full cursor-pointer outline-none disabled:opacity-50"
             >
               <option value="">
                 {bi('沿用建议 / 默认模型（自动回退）', 'Follow suggestions / default route', lang)}
@@ -862,10 +907,10 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
           </div>
 
           {/* 2. Shortcut Click Mode */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-[var(--rok-border-subtle)]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-[var(--rok-border-subtle)]">
             <div className="min-w-0">
-              <div className="text-[13px] font-medium">
-                {bi('快捷指令点击行为', 'Shortcut Click Behavior', lang)}
+              <div className="text-[13px] font-medium text-[var(--rok-text-primary)]">
+                {bi('常用指令点击行为', 'Shortcut Click Behavior', lang)}
               </div>
               <div className="text-[11.5px] text-[var(--rok-text-muted)]">
                 {bi(
@@ -877,7 +922,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
             </div>
             <div
               data-testid="advisor-shortcut-click-mode"
-              className="inline-flex rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)] p-0.5 shrink-0"
+              className="inline-flex rounded-full border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-surface-2)] p-0.5 shrink-0"
             >
               <button
                 type="button"
@@ -909,10 +954,10 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
           </div>
 
           {/* 3. Button Management Header + Add Actions */}
-          <div className="pt-2 border-t border-[var(--rok-border-subtle)] space-y-3">
+          <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
-                <div className="text-[13px] font-semibold">
+                <div className="text-[13px] font-semibold text-[var(--rok-text-primary)]">
                   {bi('工具栏按钮管理', 'Toolbar Buttons', lang)}
                 </div>
                 <div className="text-[11.5px] text-[var(--rok-text-muted)]">
@@ -928,7 +973,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                   type="button"
                   data-testid="advisor-add-advisor-btn"
                   onClick={() => openAddForm('advisor')}
-                  className="h-7 px-2.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:opacity-90"
+                  className="h-7 px-3 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold inline-flex items-center gap-1 cursor-pointer hover:opacity-90 transition"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>{bi('新增参谋', 'Add Advisor', lang)}</span>
@@ -937,17 +982,17 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                   type="button"
                   data-testid="advisor-add-shortcut-btn"
                   onClick={() => openAddForm('shortcut')}
-                  className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                  className={secondaryBtnClass}
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>{bi('新增快捷指令', 'Add Shortcut', lang)}</span>
+                  <span>{bi('新增常用指令', 'Add Shortcut', lang)}</span>
                 </button>
                 {missingBuiltinButtons.length > 0 && (
                   <button
                     type="button"
                     data-testid="advisor-restore-missing-builtins"
                     onClick={handleRestoreMissingBuiltins}
-                    className="h-7 px-2.5 rounded-full border border-[var(--rok-border)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer hover:bg-[var(--rok-bg-surface-2)]"
+                    className={secondaryBtnClass}
                   >
                     <RotateCcw className="w-3 h-3" />
                     <span>{bi('恢复缺失内置项', 'Restore missing built-ins', lang)}</span>
@@ -956,22 +1001,22 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
               </div>
             </div>
 
-            {/* Add Custom Advisor / Shortcut Form */}
+            {/* Add Custom Advisor / Shortcut Form (native monochrome surface) */}
             {addMode !== 'none' && (
               <form
                 data-testid={
                   addMode === 'advisor' ? 'advisor-add-advisor-form' : 'advisor-add-shortcut-form'
                 }
                 onSubmit={handleCreateCustom}
-                className="rounded-[14px] border border-[#D6E8FF] dark:border-[#1D6CE0]/35 bg-[#EBF4FF]/45 dark:bg-[#1D6CE0]/10 p-3 space-y-2.5"
+                className="rounded-[12px] border border-[var(--rok-border)] bg-[var(--rok-bg-surface-2)]/70 p-3 space-y-2.5"
               >
-                <div className="text-[12.5px] font-semibold">
+                <div className="text-[12.5px] font-semibold text-[var(--rok-text-primary)]">
                   {addMode === 'advisor'
                     ? bi('新增自定义参谋', 'New Custom Advisor', lang)
-                    : bi('新增快捷指令', 'New Custom Shortcut', lang)}
+                    : bi('新增常用指令', 'New Custom Shortcut', lang)}
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <label className="space-y-1 sm:col-span-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1">
                     <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
                       {bi('名称', 'Label', lang)}
                     </span>
@@ -988,25 +1033,18 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                           : bi('例如：先写测试', 'e.g. Write tests first', lang)
                       }
                       onChange={(e) => setNewLabel(e.target.value)}
-                      className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
+                      className={inputClass}
                     />
                   </label>
-                  <label className="space-y-1">
-                    <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
-                      {bi('图标', 'Icon', lang)}
-                    </span>
-                    <input
-                      type="text"
-                      data-testid={addMode === 'advisor' ? 'new-advisor-icon' : 'new-shortcut-icon'}
-                      value={newIcon}
-                      maxLength={16}
-                      onChange={(e) => setNewIcon(e.target.value)}
-                      className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
-                    />
-                  </label>
+                  {renderIconField(
+                    newIcon,
+                    setNewIcon,
+                    addMode === 'advisor' ? 'new-advisor-icon' : 'new-shortcut-icon',
+                    addMode,
+                  )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   {addMode === 'advisor' ? (
                     <label className="space-y-1">
                       <span className="text-[11px] font-medium text-[var(--rok-text-secondary)]">
@@ -1016,7 +1054,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                         data-testid="new-advisor-template"
                         value={newTemplate}
                         onChange={(e) => setNewTemplate(e.target.value as AdvisorResultViewKind)}
-                        className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px]"
+                        className={inputClass}
                       >
                         {(['rewrite', 'options', 'explain'] as const).map((tpl) => (
                           <option key={tpl} value={tpl}>
@@ -1036,7 +1074,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                         value={newGroup}
                         maxLength={64}
                         onChange={(e) => setNewGroup(e.target.value)}
-                        className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] outline-none"
+                        className={inputClass}
                       />
                     </label>
                   )}
@@ -1051,7 +1089,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                       }
                       value={newPlacement}
                       onChange={(e) => setNewPlacement(e.target.value as 'bar' | 'menu')}
-                      className="w-full h-8 px-2.5 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px]"
+                      className={inputClass}
                     >
                       <option value="bar">{bi('工具栏 (bar)', 'Bar', lang)}</option>
                       <option value="menu">{bi('下拉菜单 (menu)', 'Menu', lang)}</option>
@@ -1078,13 +1116,13 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                             lang,
                           )
                         : bi(
-                            '点击该快捷指令时插入草稿框的文本…',
+                            '点击该常用指令时插入草稿框的文本…',
                             'Text inserted into the draft box on click…',
                             lang,
                           )
                     }
                     onChange={(e) => setNewPromptOrText(e.target.value)}
-                    className="w-full px-2.5 py-2 rounded-[8px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] text-[12.5px] leading-relaxed outline-none"
+                    className={textareaClass}
                   />
                 </label>
 
@@ -1093,7 +1131,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                     type="button"
                     data-testid="advisor-add-cancel"
                     onClick={() => setAddMode('none')}
-                    className="h-7 px-3 rounded-full border border-[var(--rok-border)] text-[12px] font-medium cursor-pointer hover:bg-[var(--rok-bg-surface-2)]"
+                    className={secondaryBtnClass}
                   >
                     {bi('取消', 'Cancel', lang)}
                   </button>
@@ -1103,7 +1141,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                       addMode === 'advisor' ? 'new-advisor-submit' : 'new-shortcut-submit'
                     }
                     disabled={saving || !newLabel.trim() || !newPromptOrText.trim()}
-                    className="h-7 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[12px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
+                    className="h-7 px-3.5 rounded-full bg-[var(--rok-accent)] text-[var(--rok-accent-text)] text-[11.5px] font-semibold cursor-pointer hover:opacity-90 disabled:opacity-45"
                   >
                     {bi('添加', 'Create', lang)}
                   </button>
@@ -1112,26 +1150,26 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
             )}
 
             {/* Advisors list */}
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <div className="text-[11px] font-bold uppercase tracking-wide text-[var(--rok-text-muted)]">
                 {bi(`参谋按钮 (${advisorButtons.length})`, `Advisors (${advisorButtons.length})`, lang)}
               </div>
               <div
                 data-testid="advisor-settings-advisors-list"
-                className="divide-y divide-[var(--rok-border-subtle)] rounded-[12px] border border-[var(--rok-border-subtle)] px-3 py-1 bg-[var(--rok-bg-paper)]/50"
+                className="divide-y divide-[var(--rok-border-subtle)] rounded-[12px] border border-[var(--rok-border-subtle)] px-3 py-1 bg-[var(--rok-bg-paper)]/60"
               >
                 {advisorButtons.map((btn, i) => renderButtonRow(btn, i, advisorButtons.length))}
               </div>
             </div>
 
             {/* Shortcuts list */}
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <div className="text-[11px] font-bold uppercase tracking-wide text-[var(--rok-text-muted)]">
-                {bi(`快捷指令 (${shortcutButtons.length})`, `Shortcuts (${shortcutButtons.length})`, lang)}
+                {bi(`常用指令 (${shortcutButtons.length})`, `Shortcuts (${shortcutButtons.length})`, lang)}
               </div>
               <div
                 data-testid="advisor-settings-shortcuts-list"
-                className="divide-y divide-[var(--rok-border-subtle)] rounded-[12px] border border-[var(--rok-border-subtle)] px-3 py-1 bg-[var(--rok-bg-paper)]/50"
+                className="divide-y divide-[var(--rok-border-subtle)] rounded-[12px] border border-[var(--rok-border-subtle)] px-3 py-1 bg-[var(--rok-bg-paper)]/60"
               >
                 {shortcutButtons.map((btn, i) => renderButtonRow(btn, i, shortcutButtons.length))}
               </div>
@@ -1142,7 +1180,7 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
           <div className="pt-3 border-t border-[var(--rok-border-subtle)] space-y-2">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div>
-                <div className="text-[12.5px] font-medium">
+                <div className="text-[12.5px] font-medium text-[var(--rok-text-primary)]">
                   {bi('配置导入 / 导出（JSON）', 'Export / Import Config (JSON)', lang)}
                 </div>
                 <div className="text-[11px] text-[var(--rok-text-muted)]">
@@ -1158,12 +1196,12 @@ export const AdvisorSettingsSection: React.FC<AdvisorSettingsSectionProps> = ({
                   type="button"
                   data-testid="advisor-export"
                   onClick={handleExportJson}
-                  className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                  className={secondaryBtnClass}
                 >
                   <Download className="w-3 h-3" />
                   <span>{bi('导出 JSON', 'Export JSON', lang)}</span>
                 </button>
-                <label className="h-7 px-3 rounded-full border border-[var(--rok-border)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)] text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer">
+                <label className={secondaryBtnClass}>
                   <Upload className="w-3 h-3" />
                   <span>{bi('导入 JSON', 'Import JSON', lang)}</span>
                   <input

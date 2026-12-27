@@ -226,13 +226,13 @@ describe('M4 AdvisorSettingsSection', () => {
     });
     await waitFor(() => expect(screen.queryByTestId('shortcut-btn-shortcut-grill-me')).toBeNull());
 
-    // Reorder 卡壳诊断 up (swap with 打磨草稿)
+    // Reorder 帮我问 up (swap with 优化提示词)
     fireEvent.click(screen.getByTestId('advisor-btn-up-advisor-stuck'));
     await waitFor(() => {
       const wide = screen.getByTestId('advisor-toolbar-wide');
       const btns = Array.from(wide.querySelectorAll('button')).map((b) => b.textContent);
-      expect(btns[0]).toContain('卡壳诊断');
-      expect(btns[1]).toContain('打磨草稿');
+      expect(btns[0]).toContain('帮我问');
+      expect(btns[1]).toContain('优化提示词');
     });
   });
 
@@ -290,10 +290,10 @@ describe('M4 AdvisorSettingsSection', () => {
       expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).toContain('深度打磨');
     });
 
-    // Restore default
+    // Restore default -> restores to new built-in label (优化提示词)
     fireEvent.click(screen.getByTestId('advisor-btn-reset-advisor-polish'));
     await waitFor(() => {
-      expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).toContain('打磨草稿');
+      expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).toContain('优化提示词');
       expect(screen.getByTestId('advisor-setting-item-advisor-polish').textContent).not.toContain('深度打磨');
     });
   });

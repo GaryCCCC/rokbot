@@ -278,7 +278,7 @@ function migrateQuickPhrasesIntoAdvisor(
       kind: 'shortcut' as const,
       group: '我的快捷指令',
       label: formatQuickPhraseLabel(text),
-      icon: '⚡',
+      icon: 'zap',
       placement: 'menu' as const,
       order: 100 + migrated.length,
       text,

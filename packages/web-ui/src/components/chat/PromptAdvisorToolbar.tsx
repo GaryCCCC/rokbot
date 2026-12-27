@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Loader2 } from 'lucide-react';
+import { ChevronDown, Loader2, Sparkles, Zap } from 'lucide-react';
 import {
   DEFAULT_ADVISOR_BUTTONS,
   DEFAULT_ADVISOR_STRATEGIES,
@@ -7,6 +7,7 @@ import {
   type AdvisorButton,
   type AdvisorStrategy,
 } from '@rokbot/protocol';
+import { AdvisorIcon } from './AdvisorIcon';
 
 export interface PromptAdvisorToolbarProps {
   buttons: AdvisorButton[];
@@ -42,6 +43,7 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
   const isOverflowingRef = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const wideRef = useRef<HTMLDivElement>(null);
+  const openMenuRef = useRef<HTMLDivElement>(null);
   const overflowThresholdRef = useRef<number>(0);
 
   const effectiveStrategies = strategies.length > 0 ? strategies : DEFAULT_ADVISOR_STRATEGIES;
@@ -100,6 +102,35 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
     if (wideEl) ro.observe(wideEl);
     return () => ro.disconnect();
   }, [measureOverflow]);
+
+  // Clamp any open dropdown menu strictly within viewport horizontal bounds [8, innerWidth - 8]
+  const clampOpenMenu = useCallback(() => {
+    const menuEl = openMenuRef.current;
+    if (!menuEl) return;
+    menuEl.style.transform = '';
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 0;
+    if (vw <= 0) return;
+    const rect = menuEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const margin = 8;
+    let shiftX = 0;
+    if (rect.right > vw - margin) {
+      shiftX = vw - margin - rect.right;
+    }
+    if (rect.left + shiftX < margin) {
+      shiftX = margin - rect.left;
+    }
+    if (shiftX !== 0) {
+      menuEl.style.transform = `translateX(${Math.round(shiftX)}px)`;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (openMenu === 'none') return;
+    clampOpenMenu();
+    window.addEventListener('resize', clampOpenMenu);
+    return () => window.removeEventListener('resize', clampOpenMenu);
+  }, [openMenu, clampOpenMenu]);
 
   useEffect(() => {
     if (openMenu === 'none') return;
@@ -165,7 +196,7 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
   const groupShortcuts = (list: AdvisorButton[]) => {
     const groups = new Map<string, AdvisorButton[]>();
     for (const btn of list) {
-      const groupName = btn.group?.trim() || '快捷指令';
+      const groupName = btn.group?.trim() || '常用';
       const arr = groups.get(groupName) ?? [];
       arr.push(btn);
       groups.set(groupName, arr);
@@ -210,13 +241,13 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
   };
 
   const pillClass =
-    'h-[26px] px-2 rounded-full border border-[var(--rok-border-subtle)] text-[12px] font-medium whitespace-nowrap inline-flex items-center gap-1 shrink-0 transition cursor-pointer bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] disabled:opacity-45 disabled:cursor-not-allowed';
+    'h-[26px] px-2 rounded-full border border-[var(--rok-border-subtle)] text-[12px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer bg-[var(--rok-bg-card)] text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] disabled:opacity-45 disabled:cursor-not-allowed';
 
   const shortcutPillClass =
-    'h-[26px] px-2 rounded-full border border-[#D6E8FF] dark:border-[#1D6CE0]/30 text-[12px] font-medium whitespace-nowrap inline-flex items-center gap-1 shrink-0 transition cursor-pointer bg-[#EBF4FF] dark:bg-[#1D6CE0]/18 text-[#1D6CE0] dark:text-[#7AB8FF] hover:bg-[#DCEBFF] dark:hover:bg-[#1D6CE0]/26';
+    'h-[26px] px-2 rounded-full border border-[var(--rok-border-subtle)] text-[12px] font-medium whitespace-nowrap inline-flex items-center gap-1.5 shrink-0 transition cursor-pointer bg-[var(--rok-bg-surface-2)]/85 text-[var(--rok-text-primary)] hover:bg-[var(--rok-bg-surface-2)] hover:border-[var(--rok-border)]';
 
   const menuContainerClass =
-    'absolute bottom-full mb-1.5 z-40 min-w-[210px] max-w-[300px] max-h-[min(60vh,420px)] overflow-y-auto rounded-[14px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] shadow-[0_12px_32px_rgba(0,0,0,0.16)] p-1.5';
+    'absolute bottom-full mb-1.5 z-40 min-w-[196px] max-w-[min(280px,calc(100vw-16px))] max-h-[min(60vh,420px)] overflow-y-auto rounded-[14px] border border-[var(--rok-border)] bg-[var(--rok-bg-card)] shadow-[0_14px_36px_rgba(0,0,0,0.18)] dark:shadow-[0_16px_42px_rgba(0,0,0,0.52)] p-1.5';
 
   const forceCompact = compact || isOverflowing;
   const desktopVisibilityClass = forceCompact ? 'hidden' : 'hidden sm:flex';
@@ -252,10 +283,15 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                 className={pillClass}
               >
                 {isActiveLoading ? (
-                  <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                ) : btn.icon ? (
-                  <span aria-hidden="true">{btn.icon}</span>
-                ) : null}
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-[var(--rok-text-secondary)]" />
+                ) : (
+                  <AdvisorIcon
+                    icon={btn.icon}
+                    buttonId={btn.id}
+                    kind="advisor"
+                    className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+                  />
+                )}
                 <span>{btn.label}</span>
               </button>
             );
@@ -270,11 +306,15 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                 onClick={() => setOpenMenu((cur) => (cur === 'more-advisor' ? 'none' : 'more-advisor'))}
                 className={pillClass}
               >
-                <span>更多参谋</span>
-                <ChevronDown className="w-3 h-3 opacity-70" />
+                <span>更多</span>
+                <ChevronDown className="w-3 h-3 opacity-65" />
               </button>
               {openMenu === 'more-advisor' && (
-                <div data-testid="advisor-more-menu" className={`${menuContainerClass} left-0`}>
+                <div
+                  ref={openMenuRef}
+                  data-testid="advisor-more-menu"
+                  className={`${menuContainerClass} left-0`}
+                >
                   {advisorMenuButtons.map((btn) => {
                     const disabled = isAdvisorDisabled(btn);
                     const strat = resolveStrategy(btn);
@@ -289,7 +329,12 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                         onClick={() => handleAdvisorClick(btn)}
                         className="w-full text-left px-2.5 py-1.5 rounded-[10px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                       >
-                        {btn.icon && <span aria-hidden="true">{btn.icon}</span>}
+                        <AdvisorIcon
+                          icon={btn.icon}
+                          buttonId={btn.id}
+                          kind="advisor"
+                          className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+                        />
                         <span className="truncate font-medium">{btn.label}</span>
                       </button>
                     );
@@ -319,7 +364,12 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
               onClick={() => handleShortcutClick(btn)}
               className={shortcutPillClass}
             >
-              {btn.icon && <span aria-hidden="true">{btn.icon}</span>}
+              <AdvisorIcon
+                icon={btn.icon}
+                buttonId={btn.id}
+                kind="shortcut"
+                className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+              />
               <span>{btn.label}</span>
             </button>
           ))}
@@ -333,11 +383,15 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                 onClick={() => setOpenMenu((cur) => (cur === 'shortcut' ? 'none' : 'shortcut'))}
                 className={shortcutPillClass}
               >
-                <span>快捷指令</span>
-                <ChevronDown className="w-3 h-3 opacity-70" />
+                <span>常用</span>
+                <ChevronDown className="w-3 h-3 opacity-65" />
               </button>
               {openMenu === 'shortcut' && (
-                <div data-testid="shortcut-menu" className={`${menuContainerClass} right-0`}>
+                <div
+                  ref={openMenuRef}
+                  data-testid="shortcut-menu"
+                  className={`${menuContainerClass} right-0`}
+                >
                   {shortcutMenuGroups.map(([groupName, items]) => (
                     <div key={groupName} className="mb-1.5 last:mb-0">
                       <div className="px-2 py-1 text-[11px] font-semibold text-[var(--rok-text-muted)]">
@@ -352,7 +406,12 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                           onClick={() => handleShortcutClick(btn)}
                           className="w-full text-left px-2.5 py-1.5 rounded-[10px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] cursor-pointer"
                         >
-                          {btn.icon && <span aria-hidden="true">{btn.icon}</span>}
+                          <AdvisorIcon
+                            icon={btn.icon}
+                            buttonId={btn.id}
+                            kind="shortcut"
+                            className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+                          />
                           <span className="truncate font-medium">{btn.label}</span>
                         </button>
                       ))}
@@ -365,10 +424,10 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
         </div>
       </div>
 
-      {/* Narrow-screen collapsed pills (single line, no wrapping) */}
+      {/* Narrow-screen collapsed pills (single line, no wrapping, menus clamped within viewport) */}
       <div
         data-testid="advisor-toolbar-compact"
-        className={`${compactVisibilityClass} items-center gap-1.5 flex-nowrap w-full`}
+        className={`${compactVisibilityClass} relative items-center gap-1.5 flex-nowrap w-full`}
       >
         {allAdvisorButtons.length > 0 && (
           <div className="relative shrink-0">
@@ -381,12 +440,16 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
               }
               className={pillClass}
             >
-              <span aria-hidden="true">✨</span>
-              <span>参谋</span>
-              <ChevronDown className="w-3 h-3 opacity-70" />
+              <Sparkles className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]" strokeWidth={1.85} aria-hidden="true" />
+              <span>更多</span>
+              <ChevronDown className="w-3 h-3 opacity-65" />
             </button>
             {openMenu === 'compact-advisor' && (
-              <div data-testid="advisor-compact-menu" className={`${menuContainerClass} left-0`}>
+              <div
+                ref={openMenuRef}
+                data-testid="advisor-compact-menu"
+                className={`${menuContainerClass} left-0`}
+              >
                 {allAdvisorButtons.map((btn) => {
                   const disabled = isAdvisorDisabled(btn);
                   const strat = resolveStrategy(btn);
@@ -401,7 +464,12 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                       onClick={() => handleAdvisorClick(btn)}
                       className="w-full text-left px-2.5 py-1.5 rounded-[10px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                     >
-                      {btn.icon && <span aria-hidden="true">{btn.icon}</span>}
+                      <AdvisorIcon
+                        icon={btn.icon}
+                        buttonId={btn.id}
+                        kind="advisor"
+                        className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+                      />
                       <span className="truncate font-medium">{btn.label}</span>
                     </button>
                   );
@@ -422,12 +490,16 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
               }
               className={shortcutPillClass}
             >
-              <span aria-hidden="true">⚡</span>
-              <span>快捷指令</span>
-              <ChevronDown className="w-3 h-3 opacity-70" />
+              <Zap className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]" strokeWidth={1.85} aria-hidden="true" />
+              <span>常用</span>
+              <ChevronDown className="w-3 h-3 opacity-65" />
             </button>
             {openMenu === 'compact-shortcut' && (
-              <div data-testid="shortcut-compact-menu" className={`${menuContainerClass} left-0`}>
+              <div
+                ref={openMenuRef}
+                data-testid="shortcut-compact-menu"
+                className={`${menuContainerClass} right-0`}
+              >
                 {allShortcutGroups.map(([groupName, items]) => (
                   <div key={groupName} className="mb-1.5 last:mb-0">
                     <div className="px-2 py-1 text-[11px] font-semibold text-[var(--rok-text-muted)]">
@@ -442,7 +514,12 @@ export const PromptAdvisorToolbar: React.FC<PromptAdvisorToolbarProps> = ({
                         onClick={() => handleShortcutClick(btn)}
                         className="w-full text-left px-2.5 py-1.5 rounded-[10px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--rok-bg-surface-2)] text-[var(--rok-text-primary)] cursor-pointer"
                       >
-                        {btn.icon && <span aria-hidden="true">{btn.icon}</span>}
+                        <AdvisorIcon
+                          icon={btn.icon}
+                          buttonId={btn.id}
+                          kind="shortcut"
+                          className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-secondary)]"
+                        />
                         <span className="truncate font-medium">{btn.label}</span>
                       </button>
                     ))}

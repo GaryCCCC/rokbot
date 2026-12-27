@@ -61,7 +61,7 @@ export type AdvisorButton = z.infer<typeof AdvisorButtonSchema>;
 export const DEFAULT_ADVISOR_STRATEGIES: AdvisorStrategy[] = [
   {
     id: 'polish',
-    name: '打磨草稿',
+    name: '优化提示词',
     prompt:
       '在不改变用户原意的前提下（「加深不做大」），结合最近对话把草稿打磨得更清晰可执行：补全明确目标、范围边界（这次不做什么）、验收标准以及要真证据的要求；保留命令、路径和代码块原文，不要擅自扩大需求。',
     inputPolicy: 'draft-required',
@@ -76,7 +76,7 @@ export const DEFAULT_ADVISOR_STRATEGIES: AdvisorStrategy[] = [
   },
   {
     id: 'stuck',
-    name: '卡壳诊断',
+    name: '帮我问',
     prompt:
       '用大白话一句话诊断用户现在卡在哪里；挑出 2–4 个对话中容易让人困惑的圈内术语并通俗解释；给出 1–2 个换种问法的具体选项，方便用户直接填入草稿继续推进。',
     inputPolicy: 'context-optional-draft',
@@ -106,7 +106,7 @@ export const DEFAULT_ADVISOR_STRATEGIES: AdvisorStrategy[] = [
   },
   {
     id: 'progress',
-    name: '捋进度',
+    name: '进度汇总',
     prompt:
       '根据最近上下文清晰梳理进展，按三块列出：「已完成」「卡在哪」「等我拍板的决定」；如有必要，附带 1 句「建议下一句追问」。',
     inputPolicy: 'long-context',
@@ -121,7 +121,7 @@ export const DEFAULT_ADVISOR_STRATEGIES: AdvisorStrategy[] = [
   },
   {
     id: 'challenge',
-    name: '挑刺把关',
+    name: '帮我挑刺',
     prompt:
       '在用户动手或拍板前唱反调：指出 2–3 个最危险的前提漏洞、隐含假设或影响面风险，并为每条风险给出一个可直接追问 Bot 的具体问题选项。',
     inputPolicy: 'context-optional-draft',
@@ -142,8 +142,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'advisor-polish',
     kind: 'advisor',
     group: '参谋',
-    label: '打磨草稿',
-    icon: '✨',
+    label: '优化提示词',
+    icon: 'sparkles',
     placement: 'bar',
     order: 0,
     refId: 'polish',
@@ -155,8 +155,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'advisor-stuck',
     kind: 'advisor',
     group: '参谋',
-    label: '卡壳诊断',
-    icon: '🧭',
+    label: '帮我问',
+    icon: 'compass',
     placement: 'bar',
     order: 1,
     refId: 'stuck',
@@ -169,7 +169,7 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     kind: 'advisor',
     group: '参谋',
     label: '说人话',
-    icon: '🗣',
+    icon: 'message-circle',
     placement: 'bar',
     order: 2,
     refId: 'plain',
@@ -181,8 +181,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'advisor-progress',
     kind: 'advisor',
     group: '参谋',
-    label: '捋进度',
-    icon: '📋',
+    label: '进度汇总',
+    icon: 'list-checks',
     placement: 'menu',
     order: 3,
     refId: 'progress',
@@ -194,8 +194,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'advisor-challenge',
     kind: 'advisor',
     group: '参谋',
-    label: '挑刺把关',
-    icon: '🛡',
+    label: '帮我挑刺',
+    icon: 'shield-alert',
     placement: 'menu',
     order: 4,
     refId: 'challenge',
@@ -208,8 +208,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-grill-me',
     kind: 'shortcut',
     group: '理解与对齐',
-    label: 'Grill Me',
-    icon: '🔥',
+    label: '调查问卷',
+    icon: 'clipboard-list',
     placement: 'bar',
     order: 0,
     text: '先别动手，对我开启 Grill-Me 模式：围绕我的想法顺着决策树逐个追问，直到所有关键设计与边界都敲定；每次只问 1 个最关键问题，并给出你的推荐选项和理由。',
@@ -221,8 +221,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-align',
     kind: 'shortcut',
     group: '理解与对齐',
-    label: '先对齐',
-    icon: '🎯',
+    label: '先确认',
+    icon: 'target',
     placement: 'bar',
     order: 1,
     text: '先别动手，用大白话复述你理解的目标、范围边界（这次不做什么）和验收标准；若有歧义只追问 1 个最关键的问题，确认后再干。',
@@ -234,8 +234,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-minimal-plan',
     kind: 'shortcut',
     group: '理解与对齐',
-    label: '先看极简方案',
-    icon: '📐',
+    label: '先出方案',
+    icon: 'layout-template',
     placement: 'menu',
     order: 2,
     text: '先别直接改代码或出成品：从第一性原理先给最简方案（先删什么、核心结构/接口是什么、为什么不搞更复杂的方案），确认后再执行。',
@@ -248,8 +248,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-check-premise',
     kind: 'shortcut',
     group: '纠偏与理解',
-    label: '停下查前提',
-    icon: '🛑',
+    label: '换个思路',
+    icon: 'refresh-cw',
     placement: 'menu',
     order: 3,
     text: '先停下来别再试同类修法了！把我们前面默认成立的前提写出来，先设计一个最小实测直接验证前提本身对不对，找到真正根因再改。',
@@ -261,8 +261,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-teach-me',
     kind: 'shortcut',
     group: '纠偏与理解',
-    label: '教明白我',
-    icon: '💡',
+    label: '讲明白',
+    icon: 'lightbulb',
     placement: 'menu',
     order: 4,
     text: '把这块讲透让我真正理解：先讲清它是怎么跑起来的（How），再讲清为什么这么设计、放弃了什么取舍（Why），举具体例子。',
@@ -275,8 +275,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-real-evidence',
     kind: 'shortcut',
     group: '验收与沉淀',
-    label: '要真证据',
-    icon: '✅',
+    label: '给依据',
+    icon: 'badge-check',
     placement: 'bar',
     order: 5,
     text: '交付前请对真实产物跑验证（真命令/真接口/真页面），贴出实际输出或关键证据；涉及数字写明口径与分母，不要只口头说改好了。',
@@ -289,7 +289,7 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     kind: 'shortcut',
     group: '验收与沉淀',
     label: '去 AI 味',
-    icon: '✂️',
+    icon: 'eraser',
     placement: 'menu',
     order: 6,
     text: '把上面内容去 AI 味重写：删掉空话套话、铺垫总结和刻意排比，保留核心事实与判断，写得像真人在说话。',
@@ -301,8 +301,8 @@ export const DEFAULT_ADVISOR_BUTTONS: AdvisorButton[] = [
     id: 'shortcut-retro',
     kind: 'shortcut',
     group: '验收与沉淀',
-    label: '复盘沉淀',
-    icon: '🧠',
+    label: '总结经验',
+    icon: 'book-open',
     placement: 'menu',
     order: 7,
     text: '复盘刚才这一轮：踩了什么坑、我纠正了什么？提炼 1～3 条可复用经验，优先给自动检查/结构化防错建议，其次提炼成一句话记忆或规则。',
@@ -421,6 +421,87 @@ export function isLegacyPlaceholderAdvisorConfig(raw: Record<string, unknown> | 
   return false;
 }
 
+const DEFAULT_BUTTON_BY_ID = new Map(DEFAULT_ADVISOR_BUTTONS.map((b) => [b.id, b]));
+const DEFAULT_STRATEGY_BY_ID = new Map(DEFAULT_ADVISOR_STRATEGIES.map((s) => [s.id, s]));
+
+const LEGACY_BUILTIN_BUTTON_LABELS: Record<string, ReadonlySet<string>> = {
+  'advisor-polish': new Set(['打磨草稿']),
+  'advisor-stuck': new Set(['卡壳诊断']),
+  'advisor-plain': new Set(['说人话']),
+  'advisor-progress': new Set(['捋进度']),
+  'advisor-challenge': new Set(['挑刺把关', '挑刺前提']),
+  'shortcut-grill-me': new Set(['Grill Me']),
+  'shortcut-align': new Set(['先对齐']),
+  'shortcut-minimal-plan': new Set(['先看极简方案', '先出蓝图']),
+  'shortcut-check-premise': new Set(['停下查前提', '换个角度']),
+  'shortcut-teach-me': new Set(['教明白我', '讲清楚']),
+  'shortcut-real-evidence': new Set(['要真证据']),
+  'shortcut-de-ai': new Set(['去 AI 味']),
+  'shortcut-retro': new Set(['复盘沉淀', '总结沉淀']),
+};
+
+const LEGACY_BUILTIN_BUTTON_ICONS: Record<string, ReadonlySet<string>> = {
+  'advisor-polish': new Set(['✨']),
+  'advisor-stuck': new Set(['🧭']),
+  'advisor-plain': new Set(['🗣', '🗣️']),
+  'advisor-progress': new Set(['📋']),
+  'advisor-challenge': new Set(['🛡', '🛡️']),
+  'shortcut-grill-me': new Set(['🔥']),
+  'shortcut-align': new Set(['🎯']),
+  'shortcut-minimal-plan': new Set(['📐']),
+  'shortcut-check-premise': new Set(['🛑']),
+  'shortcut-teach-me': new Set(['💡']),
+  'shortcut-real-evidence': new Set(['✅']),
+  'shortcut-de-ai': new Set(['✂️', '✂']),
+  'shortcut-retro': new Set(['🧠']),
+};
+
+const LEGACY_BUILTIN_STRATEGY_NAMES: Record<string, ReadonlySet<string>> = {
+  polish: new Set(['打磨草稿']),
+  stuck: new Set(['卡壳诊断']),
+  plain: new Set(['说人话']),
+  progress: new Set(['捋进度']),
+  challenge: new Set(['挑刺把关', '挑刺前提']),
+};
+
+function migrateBuiltinLabelsAndIcons(nested: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...nested };
+  if (Array.isArray(nested.buttons)) {
+    next.buttons = nested.buttons.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const btn = item as Record<string, unknown>;
+      const id = typeof btn.id === 'string' ? btn.id : '';
+      const defBtn = DEFAULT_BUTTON_BY_ID.get(id);
+      if (!defBtn) return item;
+      let changed = false;
+      const patched: Record<string, unknown> = { ...btn };
+      if (typeof btn.label === 'string' && LEGACY_BUILTIN_BUTTON_LABELS[id]?.has(btn.label)) {
+        patched.label = defBtn.label;
+        changed = true;
+      }
+      if (typeof btn.icon === 'string' && LEGACY_BUILTIN_BUTTON_ICONS[id]?.has(btn.icon)) {
+        patched.icon = defBtn.icon;
+        changed = true;
+      }
+      return changed ? patched : item;
+    });
+  }
+  if (Array.isArray(nested.strategies)) {
+    next.strategies = nested.strategies.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const strat = item as Record<string, unknown>;
+      const id = typeof strat.id === 'string' ? strat.id : '';
+      const defStrat = DEFAULT_STRATEGY_BY_ID.get(id);
+      if (!defStrat) return item;
+      if (typeof strat.name === 'string' && LEGACY_BUILTIN_STRATEGY_NAMES[id]?.has(strat.name)) {
+        return { ...strat, name: defStrat.name };
+      }
+      return item;
+    });
+  }
+  return next;
+}
+
 export function advisorDefaults(raw?: Partial<AdvisorConfig> | null): AdvisorConfig {
   const input = (raw ?? {}) as Record<string, unknown>;
   const nestedRaw =
@@ -441,6 +522,8 @@ export function advisorDefaults(raw?: Partial<AdvisorConfig> | null): AdvisorCon
       strategies: DEFAULT_ADVISOR_STRATEGIES,
       buttons: [...DEFAULT_ADVISOR_BUTTONS, ...customButtons],
     };
+  } else if (nestedRaw) {
+    upgradedNested = migrateBuiltinLabelsAndIcons(nestedRaw);
   }
   return AdvisorConfigSchema.parse({
     ...DEFAULT_ADVISOR_CONFIG,
