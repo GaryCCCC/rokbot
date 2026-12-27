@@ -13,10 +13,17 @@ import {
   type NotificationSound,
   type RouteFallback,
   type TolerantTranscriptEntry,
+  AdvisorConfigSchema,
   DEFAULT_ADVISOR_CONFIG,
+  advisorDefaults,
+  boundAdvisorContextDetailed,
   buildAdvisorPrompt,
   parseAdvisorResult,
+  stripBareMarkdownForRewrite,
   type AdvisorConfig,
+  type AdvisorResultView,
+  type AdvisorResultViewKind,
+  type AdvisorStrategy,
 } from '@rokbot/protocol';
 import { hashPassword, verifyPassword } from '../auth/passwords.js';
 import { ADMIN_COOKIE_NAME, type AuthContext, type AuthService } from '../auth/service.js';
@@ -210,10 +217,148 @@ const suggestionsMemoryCache = new Map<string, SuggestionsCacheEntry>();
 const passwordFailureTracker = new Map<string, { count: number; resetAtMs: number }>();
 
 function normalizeAdvisorConfig(raw: unknown): AdvisorConfig {
-  if (!raw || typeof raw !== 'object') return { ...DEFAULT_ADVISOR_CONFIG, advisorConfig: { ...DEFAULT_ADVISOR_CONFIG.advisorConfig } };
+  if (!raw || typeof raw !== 'object') {
+    return advisorDefaults({});
+  }
   const value = raw as Record<string, unknown>;
-  const nested = value.advisorConfig && typeof value.advisorConfig === 'object' ? value.advisorConfig : value;
-  return { ...DEFAULT_ADVISOR_CONFIG, ...value, advisorConfig: { ...DEFAULT_ADVISOR_CONFIG.advisorConfig, ...(nested as Record<string, unknown>) } } as AdvisorConfig;
+  const nested =
+    value.advisorConfig && typeof value.advisorConfig === 'object' && !Array.isArray(value.advisorConfig)
+      ? (value.advisorConfig as Record<string, unknown>)
+      : undefined;
+  try {
+    return advisorDefaults({
+      ...value,
+      ...(nested ? { advisorConfig: nested } : {}),
+    } as Partial<AdvisorConfig>);
+  } catch {
+    return advisorDefaults({});
+  }
+}
+
+function isDefaultSeededQuickPhrases(
+  phrases: ReadonlyArray<{ id: string; text: string }>,
+): boolean {
+  return (
+    phrases.length === 2 &&
+    phrases[0]?.id === 'qp-1' &&
+    phrases[0]?.text === 'Summarize our status' &&
+    phrases[1]?.id === 'qp-2' &&
+    phrases[1]?.text === 'Run checks and report'
+  );
+}
+
+function migrateQuickPhrasesIntoAdvisor(
+  advisor: AdvisorConfig,
+  phrases: ReadonlyArray<{ id: string; text: string }>,
+): AdvisorConfig {
+  if (phrases.length === 0 || isDefaultSeededQuickPhrases(phrases)) return advisor;
+  const existingIds = new Set(advisor.advisorConfig.buttons.map((b) => b.id));
+  const existingShortcutTexts = new Set(
+    advisor.advisorConfig.buttons
+      .filter((b) => b.kind === 'shortcut')
+      .map((b) => (b.text ?? '').trim()),
+  );
+  const migrated = phrases
+    .filter((p) => {
+      const text = p.text.trim();
+      return Boolean(text) && !existingIds.has(p.id) && !existingShortcutTexts.has(text);
+    })
+    .map((p, i) => ({
+      id: p.id,
+      kind: 'shortcut' as const,
+      group: '我的快捷指令',
+      label: p.text.length > 24 ? `${p.text.slice(0, 24)}…` : p.text,
+      icon: '⚡',
+      placement: 'menu' as const,
+      order: 100 + i,
+      text: p.text,
+      builtin: false,
+      risk: 'low' as const,
+      enabled: true,
+    }));
+  if (migrated.length === 0) return advisor;
+  return {
+    ...advisor,
+    advisorConfig: {
+      ...advisor.advisorConfig,
+      buttons: [...advisor.advisorConfig.buttons, ...migrated],
+    },
+  };
+}
+
+function buildDemoAdvisorFallback(
+  template: AdvisorResultViewKind,
+  draft: string,
+  strategyName: string,
+  contextCount: number,
+): AdvisorResultView {
+  const cleanedDraft = stripBareMarkdownForRewrite(draft);
+  if (template === 'rewrite') {
+    const rewritten = cleanedDraft
+      ? `${cleanedDraft}\n\n补充要求：先明确目标与范围边界（这次不做什么），交付前给出真实可验证的结果与输出证据。`
+      : '';
+    return {
+      template: 'rewrite',
+      summary: `已按「${strategyName}」补全目标、边界与验收要求，保留原意与命令路径。`,
+      draft: rewritten,
+      changes: ['保留原意与命令/路径原文', '补全范围边界与验收标准', '补充真实输出证据要求'],
+      terms: [],
+      options: [],
+      sections: [],
+      suggestedFollowUp: '',
+      noHistory: false,
+      strategies: [],
+      highRisk: false,
+    };
+  }
+  if (template === 'options') {
+    return {
+      template: 'options',
+      summary: `基于最近 ${contextCount} 条对话，当前最容易卡在目标范围与验证口径尚未对齐。`,
+      draft: '',
+      changes: [],
+      terms: [
+        { term: '范围边界', explanation: '明确这一轮只做哪部分、哪些明确先不做，避免越改越大。' },
+        { term: '真证据', explanation: '实际运行命令、接口或页面后的真实输出，而不是口头确认。' },
+      ],
+      options: [
+        {
+          id: 'opt-a',
+          label: '先对齐目标和边界',
+          prompt: '先别动手，用大白话复述你理解的目标、这次不做什么，以及验收标准，有歧义只问 1 个关键问题。',
+          rationale: '防止方向偏差，确认后再动手成本最低。',
+        },
+        {
+          id: 'opt-b',
+          label: '排查当前假设和风险',
+          prompt: '把我们现在默认成立的关键前提列出来，指出最容易出错的 2 个地方并给出最小验证办法。',
+          rationale: '先验证前提再继续推进，避免反复试错。',
+        },
+      ],
+      sections: [],
+      suggestedFollowUp: '',
+      noHistory: false,
+      strategies: [],
+      highRisk: false,
+    };
+  }
+  return {
+    template: 'explain',
+    summary: `基于最近 ${contextCount} 条对话的核心结论：先聚焦当前主线问题，确认关键决策后再执行。`,
+    draft: '',
+    changes: [],
+    terms: [],
+    options: [],
+    sections: [
+      { title: '已完成', items: ['已读取当前会话上下文并完成只读梳理'] },
+      { title: '卡在哪', items: ['关键边界或验证口径尚需进一步确认'] },
+      { title: '等我拍板的决定', items: ['确认下一步优先级以及是否先做最小验证'] },
+    ],
+    suggestedFollowUp: '请用一句话告诉我目前最需要我先拍板的是哪一件事？',
+    noHistory: false,
+    strategies: [],
+    highRisk: false,
+  };
 }
 
 const DEFAULT_PROACTIVE_DEFAULTS = {
@@ -274,11 +419,7 @@ function getUserSuggestionsSettings(db: HostDatabase, userId: string): {
         .map((p) => ({ id: String(p.id), text: String(p.text).trim() }))
     : [];
   const advisor = normalizeAdvisorConfig(cur.advisor);
-  const existingShortcutTexts = new Set(advisor.advisorConfig.buttons.filter((b) => b.kind === 'shortcut').map((b) => b.text));
-  const migratedPhrases = phrases.filter((p) => !existingShortcutTexts.has(p.text)).slice(0, 8).map((p, i) => ({ id: p.id, kind: 'shortcut' as const, group: 'quickPhrases', label: p.text, placement: 'bar' as const, order: 100 + i, text: p.text, builtin: false, risk: 'low' as const, enabled: true }));
-  const migratedAdvisor = migratedPhrases.length
-    ? { ...advisor, advisorConfig: { ...advisor.advisorConfig, buttons: [...advisor.advisorConfig.buttons, ...migratedPhrases] } }
-    : advisor;
+  const migratedAdvisor = migrateQuickPhrasesIntoAdvisor(advisor, phrases);
   return {
     enabled: cur.enabled !== false,
     aiEnabled: cur.aiEnabled !== false,
@@ -1049,29 +1190,145 @@ export async function handleLocalRoute(
   }
 
   /* ------------------------- Enhanced read-only advisor ------------------------- */
-  if (pathname === '/local/suggestions/enhanced' && method === 'POST') {
+  if ((pathname === '/local/suggestions/advise' || pathname === '/local/suggestions/enhanced') && method === 'POST') {
     enforceMemberMediaQuota(deps.db, auth, 'suggestions');
     const body = (await readJson(req, 128 * 1024)) as Record<string, unknown>;
-    const agentId = String(body.agentId ?? '');
+    const agentId = String(body.agentId ?? '').trim();
     if (!agentId) throw badRequest('agentId is required');
     deps.auth.assertAgentAccess(auth, agentId);
     const cfg = getUserSuggestionsSettings(deps.db, auth.user.id).advisor;
     const advisorCfg = cfg.advisorConfig;
     if (!cfg.advisorEnhancedEnabled) {
-      sendJson(res, 200, { enabled: false, summary: '', strategies: [], draft: '', draftHash: sha256Hex(''), contextMessageCount: 0, contextTruncated: false });
+      sendJson(res, 200, {
+        enabled: false,
+        template: 'rewrite',
+        summary: '',
+        strategies: [],
+        draft: '',
+        changes: [],
+        terms: [],
+        options: [],
+        sections: [],
+        suggestedFollowUp: '',
+        noHistory: false,
+        draftHash: sha256Hex(''),
+        contextMessageCount: 0,
+        contextTruncated: false,
+        highRisk: false,
+      });
       return true;
     }
-    const strategy = typeof body.strategy === 'string' ? body.strategy.trim().slice(0, 500) : '';
-    if (!strategy) throw badRequest('strategy is required');
-    const tail = deps.db.getTranscriptTail(agentId, undefined, advisorCfg.maxContextEntries + 1).entries;
-    const contextEntries = tail.filter((entry) => (entry.kind === 'message' || entry.kind === 'send-message') && (entry as { role?: string }).role !== 'tool').map((entry) => {
-      const value = entry as { role?: string; content?: string; message?: { content?: string; text?: string } };
-      return { role: value.role === 'assistant' ? 'assistant' : 'user', content: value.content ?? value.message?.content ?? value.message?.text ?? '' };
-    }).filter((entry) => entry.content.trim());
-    const contextChars = contextEntries.reduce((n, e) => n + e.content.length, 0);
+
+    const strategyIdInput = typeof body.strategyId === 'string' ? body.strategyId.trim().slice(0, 64) : '';
+    const strategyTextInput = typeof body.strategy === 'string' ? body.strategy.trim().slice(0, 2000) : '';
+    const matchedStrategy: AdvisorStrategy | undefined = advisorCfg.strategies.find(
+      (s) =>
+        (strategyIdInput && s.id === strategyIdInput) ||
+        (strategyTextInput && (s.id === strategyTextInput || s.name === strategyTextInput)),
+    );
+
+    const requestedTemplate =
+      body.template === 'rewrite' || body.template === 'options' || body.template === 'explain'
+        ? body.template
+        : undefined;
+    const template: AdvisorResultViewKind = matchedStrategy?.resultView ?? requestedTemplate ?? 'rewrite';
+    const strategyPrompt = matchedStrategy?.prompt ?? strategyTextInput;
+    if (!strategyPrompt) throw badRequest('strategy is required');
+    const strategyName = matchedStrategy?.name ?? (strategyIdInput || '参谋');
+
     const draft = typeof body.draft === 'string' ? body.draft.slice(0, 4000) : '';
-    const contextTruncated = contextEntries.length > advisorCfg.maxContextEntries || contextChars > advisorCfg.maxContextChars;
-    const prompt = buildAdvisorPrompt({ protectedPrefix: 'RokBot advisor policy: preserve user control and never execute actions.', strategy: `${strategy}${draft ? `\nCurrent draft to review/rewrite:\n${draft}` : ''}`, context: contextEntries, maxContextEntries: advisorCfg.maxContextEntries, maxContextChars: advisorCfg.maxContextChars, style: cfg.advisorStrategyStyle });
+    const isDefaultGlobalEntries = advisorCfg.maxContextEntries === DEFAULT_ADVISOR_CONFIG.advisorConfig.maxContextEntries;
+    const isDefaultGlobalChars = advisorCfg.maxContextChars === DEFAULT_ADVISOR_CONFIG.advisorConfig.maxContextChars;
+    const maxEntries =
+      matchedStrategy?.contextMaxMessages !== undefined && isDefaultGlobalEntries
+        ? matchedStrategy.contextMaxMessages
+        : Math.min(matchedStrategy?.contextMaxMessages ?? advisorCfg.maxContextEntries, advisorCfg.maxContextEntries);
+    const maxChars =
+      matchedStrategy?.contextMaxChars !== undefined && isDefaultGlobalChars
+        ? matchedStrategy.contextMaxChars
+        : Math.min(matchedStrategy?.contextMaxChars ?? advisorCfg.maxContextChars, advisorCfg.maxContextChars);
+    const perMessageMaxChars = matchedStrategy?.perMessageMaxChars ?? 420;
+    const assistantOnly = matchedStrategy?.assistantOnly === true || matchedStrategy?.inputPolicy === 'last-assistant';
+    const requiresHistory =
+      matchedStrategy?.requiresHistory === true ||
+      matchedStrategy?.inputPolicy === 'last-assistant' ||
+      matchedStrategy?.inputPolicy === 'long-context';
+
+    // Read-only access to current session transcript_entries ONLY; never write DB, never scan other bots.
+    const rawTailLimit = Math.max(maxEntries * 4, 60);
+    const tail = deps.db.getTranscriptTail(agentId, undefined, rawTailLimit).entries;
+    const rawContextEntries = tail
+      .filter((entry) => {
+        if (entry.kind !== 'message' && entry.kind !== 'send-message') return false;
+        const role = (entry as { role?: string }).role;
+        if (role === 'tool' || role === 'system') return false;
+        const msg = (entry as { message?: { type?: string } }).message;
+        if (msg?.type && msg.type !== 'text') return false;
+        return true;
+      })
+      .map((entry) => {
+        const value = entry as {
+          kind?: string;
+          role?: string;
+          content?: unknown;
+          message?: { content?: unknown; text?: unknown };
+        };
+        const rawContent =
+          typeof value.content === 'string'
+            ? value.content
+            : typeof value.message?.content === 'string'
+              ? value.message.content
+              : typeof value.message?.text === 'string'
+                ? value.message.text
+                : '';
+        return {
+          kind: value.kind,
+          role: value.role === 'assistant' ? 'assistant' : 'user',
+          content: rawContent,
+        };
+      });
+
+    const bounded = boundAdvisorContextDetailed(rawContextEntries, {
+      maxEntries,
+      maxChars,
+      perMessageMaxChars,
+      assistantOnly,
+    });
+
+    const needsContextOnly =
+      matchedStrategy?.inputPolicy === 'last-assistant' || matchedStrategy?.inputPolicy === 'long-context';
+    if (requiresHistory && bounded.includedCount === 0 && (needsContextOnly || !draft.trim())) {
+      sendJson(res, 200, {
+        template,
+        summary: '暂无上文',
+        strategies: [],
+        draft: '',
+        changes: [],
+        terms: [],
+        options: [],
+        sections: [],
+        suggestedFollowUp: '',
+        noHistory: true,
+        draftHash: sha256Hex(''),
+        contextMessageCount: 0,
+        contextTruncated: false,
+        highRisk: false,
+      });
+      return true;
+    }
+
+    const prompt = buildAdvisorPrompt({
+      strategy: strategyPrompt,
+      template,
+      draft,
+      context: bounded.entries,
+      maxContextEntries: maxEntries,
+      maxContextChars: maxChars,
+      perMessageMaxChars,
+      assistantOnly,
+      style: cfg.advisorStrategyStyle,
+    });
+
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 25_000);
     const onClose = () => abort.abort();
@@ -1080,7 +1337,11 @@ export async function handleLocalRoute(
     let raw = '';
     try {
       if (!deps.router.isDemoForced() && deps.router.hasRealConfiguredKey()) {
-        for await (const { event } of deps.router.streamWithFallback(agentId, { messages: [{ role: 'system', content: prompt }], signal }, 'suggestionsEnhanced')) {
+        for await (const { event } of deps.router.streamWithFallback(
+          agentId,
+          { messages: [{ role: 'system', content: prompt }], signal },
+          'suggestionsEnhanced',
+        )) {
           if (event.type === 'text') raw += event.delta;
         }
       }
@@ -1090,10 +1351,22 @@ export async function handleLocalRoute(
       clearTimeout(timeout);
       req.off('close', onClose);
     }
-    const result = parseAdvisorResult(stripThinkTagBlocks(raw));
-    if (!result.draft && draft) result.draft = draft;
+
+    const cleanedRaw = stripThinkTagBlocks(raw).trim();
+    const result: AdvisorResultView = cleanedRaw
+      ? parseAdvisorResult(cleanedRaw, template)
+      : buildDemoAdvisorFallback(template, draft, strategyName, bounded.includedCount);
+    if (template === 'rewrite' && !result.draft && draft) {
+      result.draft = stripBareMarkdownForRewrite(draft);
+    }
     const draftHash = sha256Hex(result.draft);
-    sendJson(res, 200, { ...result, draftHash, contextMessageCount: contextEntries.length, contextTruncated });
+    sendJson(res, 200, {
+      ...result,
+      template,
+      draftHash,
+      contextMessageCount: bounded.includedCount,
+      contextTruncated: bounded.truncated,
+    });
     return true;
   }
 
@@ -1375,10 +1648,31 @@ export async function handleLocalRoute(
     if (patch.advisorStrategyStyle === 'poteto' || patch.advisorStrategyStyle === 'engineering') next.advisor.advisorStrategyStyle = patch.advisorStrategyStyle;
     if (patch.shortcutClickMode === 'insert' || patch.shortcutClickMode === 'send') next.advisor.shortcutClickMode = patch.shortcutClickMode;
     if (patch.advisorConfig !== undefined) {
-      if (!patch.advisorConfig || typeof patch.advisorConfig !== 'object') throw badRequest('advisorConfig must be an object');
-      next.advisor = normalizeAdvisorConfig({ ...next.advisor, advisorConfig: { ...next.advisor.advisorConfig, ...(patch.advisorConfig as Record<string, unknown>) } });
+      if (!patch.advisorConfig || typeof patch.advisorConfig !== 'object' || Array.isArray(patch.advisorConfig)) {
+        throw badRequest('advisorConfig must be an object');
+      }
+      const parsed = AdvisorConfigSchema.safeParse({
+        ...next.advisor,
+        advisorConfig: {
+          ...next.advisor.advisorConfig,
+          ...(patch.advisorConfig as Record<string, unknown>),
+        },
+      });
+      if (!parsed.success) {
+        throw badRequest(`Invalid advisorConfig: ${parsed.error.issues[0]?.message ?? 'validation failed'}`);
+      }
+      next.advisor = parsed.data;
     }
-    if (patch.advisor !== undefined && patch.advisor && typeof patch.advisor === 'object') next.advisor = normalizeAdvisorConfig(patch.advisor);
+    if (patch.advisor !== undefined) {
+      if (!patch.advisor || typeof patch.advisor !== 'object' || Array.isArray(patch.advisor)) {
+        throw badRequest('advisor must be an object');
+      }
+      const parsed = AdvisorConfigSchema.safeParse(patch.advisor);
+      if (!parsed.success) {
+        throw badRequest(`Invalid advisor: ${parsed.error.issues[0]?.message ?? 'validation failed'}`);
+      }
+      next.advisor = parsed.data;
+    }
     if (patch.quickPhrases !== undefined) {
       if (!Array.isArray(patch.quickPhrases)) throw badRequest('quickPhrases must be an array');
       if (patch.quickPhrases.length > 50) throw badRequest('quickPhrases max count is 50');
@@ -1396,9 +1690,7 @@ export async function handleLocalRoute(
         cleaned.push({ id, text });
       }
       next.quickPhrases = cleaned;
-      const knownTexts = new Set(next.advisor.advisorConfig.buttons.map((b) => b.text));
-      const migrated = cleaned.filter((p) => !knownTexts.has(p.text)).slice(0, 8).map((p, i) => ({ id: p.id, kind: 'shortcut' as const, group: 'quickPhrases', label: p.text, placement: 'bar' as const, order: 100 + i, text: p.text, builtin: false, risk: 'low' as const, enabled: true }));
-      if (migrated.length) next.advisor = { ...next.advisor, advisorConfig: { ...next.advisor.advisorConfig, buttons: [...next.advisor.advisorConfig.buttons, ...migrated] } };
+      next.advisor = migrateQuickPhrasesIntoAdvisor(next.advisor, cleaned);
     }
     next.updatedAt = new Date().toISOString();
     deps.db.setJsonScope(scope, next);

@@ -2288,9 +2288,33 @@ export class RokBotApi {
     return data as SuggestionsResponse;
   }
 
-  async getEnhancedSuggestions(body: { agentId: string; strategy: string; draft?: string }): Promise<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean; highRisk?: boolean }> {
-    const r = await this.transport.request<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean }>({ method: 'POST', path: '/local/suggestions/enhanced', body });
+  async advisePrompt(
+    body: {
+      agentId: string;
+      strategyId?: string;
+      strategy?: string;
+      template?: 'rewrite' | 'options' | 'explain';
+      draft?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean; highRisk?: boolean }> {
+    const r = await this.transport.request<
+      AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean }
+    >({
+      method: 'POST',
+      path: '/local/suggestions/advise',
+      body,
+      signal,
+      timeoutMs: 26_000,
+    });
     return r.data;
+  }
+
+  async getEnhancedSuggestions(
+    body: { agentId: string; strategy: string; draft?: string },
+    signal?: AbortSignal,
+  ): Promise<AdvisorResultView & { contextMessageCount?: number; contextTruncated?: boolean; highRisk?: boolean }> {
+    return this.advisePrompt(body, signal);
   }
 
   async getInlineCompletion(

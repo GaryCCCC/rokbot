@@ -1039,14 +1039,28 @@ export class HostHttpClient {
     });
   }
 
-  getEnhancedSuggestions(
-    body: { agentId: string; strategy: string },
+  advisePrompt(
+    body: {
+      agentId: string;
+      strategyId?: string;
+      strategy?: string;
+      template?: 'rewrite' | 'options' | 'explain';
+      draft?: string;
+      draftHash?: string;
+    },
     options?: RequestOptions,
   ): Promise<AdvisorResultView> {
-    return this.request('POST', '/local/suggestions/enhanced', {
+    return this.request('POST', '/local/suggestions/advise', {
       ...options,
       body,
     });
+  }
+
+  getEnhancedSuggestions(
+    body: { agentId: string; strategy: string; draft?: string },
+    options?: RequestOptions,
+  ): Promise<AdvisorResultView> {
+    return this.advisePrompt(body, options);
   }
 
   getInlineCompletion(

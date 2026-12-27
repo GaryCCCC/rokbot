@@ -422,8 +422,12 @@ export const SuggestionsSettingsPanel: React.FC = () => {
   };
 
   const advisorEnabled = settings?.advisorEnhancedEnabled === true;
+  const applyUpdatedAdvisorSettings = (updated: SuggestionsSettings) => {
+    setSettings(updated);
+    window.dispatchEvent(new CustomEvent('rokbot:advisor-settings-updated', { detail: updated }));
+  };
   const toggleAdvisor = () => {
-    void api.updateSuggestionsSettings({ advisorEnhancedEnabled: !advisorEnabled }).then(setSettings).catch(() => undefined);
+    void api.updateSuggestionsSettings({ advisorEnhancedEnabled: !advisorEnabled }).then(applyUpdatedAdvisorSettings).catch(() => undefined);
   };
   const exportAdvisorConfig = () => {
     const blob = new Blob([JSON.stringify({ advisorEnhancedEnabled: settings?.advisorEnhancedEnabled === true, advisorStrategyStyle: settings?.advisorStrategyStyle ?? 'poteto', advisorConfig: settings?.advisorConfig ?? {}, shortcutClickMode: settings?.shortcutClickMode ?? 'insert' }, null, 2)], { type: 'application/json' });
@@ -434,7 +438,7 @@ export const SuggestionsSettingsPanel: React.FC = () => {
     <div data-testid="settings-panel-suggestions" className="space-y-4">
       <div data-testid="settings-advisor-card" className="p-4 rounded-[18px] bg-[var(--rok-bg-card)] border border-[var(--rok-border)] space-y-3">
         <div className="flex items-center justify-between"><div><div className="text-sm font-medium">{bi('Advisor 建议', 'Enhanced advisor', lang)}</div><div className="text-xs text-[var(--rok-text-muted)]">{bi('只生成草稿，不会自动发送', 'Draft-only; never auto-sends', lang)}</div></div><button type="button" data-testid="advisor-toggle" onClick={toggleAdvisor} className="px-2 py-1 rounded border">{advisorEnabled ? bi('已开启', 'On', lang) : bi('已关闭', 'Off', lang)}</button></div>
-        <div className="flex gap-2"><button type="button" data-testid="advisor-export" onClick={exportAdvisorConfig} className="px-2 py-1 rounded border text-xs">{bi('导出 JSON', 'Export JSON', lang)}</button><label className="px-2 py-1 rounded border text-xs cursor-pointer"><input type="file" accept="application/json" className="hidden" data-testid="advisor-import" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; void file.text().then((text) => { const parsed = JSON.parse(text) as Record<string, unknown>; const advisorConfig = parsed.advisorConfig && typeof parsed.advisorConfig === 'object' && !Array.isArray(parsed.advisorConfig) ? (parsed.advisorConfig as Record<string, unknown>) : {}; return api.updateSuggestionsSettings({ advisorEnhancedEnabled: parsed.advisorEnhancedEnabled === true, advisorStrategyStyle: parsed.advisorStrategyStyle === 'engineering' ? 'engineering' : 'poteto', advisorConfig, shortcutClickMode: parsed.shortcutClickMode === 'send' ? 'send' : 'insert' }).then(setSettings); }).catch(() => pushToast(bi('JSON 无效', 'Invalid JSON', lang), 'danger')); }} />{bi('导入 JSON', 'Import JSON', lang)}</label></div>
+        <div className="flex gap-2"><button type="button" data-testid="advisor-export" onClick={exportAdvisorConfig} className="px-2 py-1 rounded border text-xs">{bi('导出 JSON', 'Export JSON', lang)}</button><label className="px-2 py-1 rounded border text-xs cursor-pointer"><input type="file" accept="application/json" className="hidden" data-testid="advisor-import" onChange={(e) => { const file = e.target.files?.[0]; if (!file) return; void file.text().then((text) => { const parsed = JSON.parse(text) as Record<string, unknown>; const advisorConfig = parsed.advisorConfig && typeof parsed.advisorConfig === 'object' && !Array.isArray(parsed.advisorConfig) ? (parsed.advisorConfig as Record<string, unknown>) : {}; return api.updateSuggestionsSettings({ advisorEnhancedEnabled: parsed.advisorEnhancedEnabled === true, advisorStrategyStyle: parsed.advisorStrategyStyle === 'engineering' ? 'engineering' : 'poteto', advisorConfig, shortcutClickMode: parsed.shortcutClickMode === 'send' ? 'send' : 'insert' }).then(applyUpdatedAdvisorSettings); }).catch(() => pushToast(bi('JSON 无效', 'Invalid JSON', lang), 'danger')); }} />{bi('导入 JSON', 'Import JSON', lang)}</label></div>
       </div>
       <div
         data-testid="settings-streaming-replies-card"
