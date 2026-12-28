@@ -19,7 +19,7 @@ import {
   DEFAULT_ADVISOR_CONFIG,
   advisorDefaults,
   boundAdvisorContextDetailed,
-  buildAdvisorPrompt,
+  buildAdvisorMessages,
   parseAdvisorResult,
   stripBareMarkdownForRewrite,
   type AdvisorButton,
@@ -337,17 +337,29 @@ function buildDemoAdvisorFallback(
   draft: string,
   strategyName: string,
   contextCount: number,
+  locale = 'zh',
 ): AdvisorResultView {
+  const zh = isZhLocale(locale);
   const cleanedDraft = stripBareMarkdownForRewrite(draft);
   if (template === 'rewrite') {
     const rewritten = cleanedDraft
-      ? `${cleanedDraft}\n\n补充要求：先明确目标与范围边界（这次不做什么），交付前给出真实可验证的结果与输出证据。`
+      ? zh
+        ? `${cleanedDraft}\n\n补充要求：先明确目标与范围边界（这次不做什么），交付前给出真实可验证的结果与输出证据。`
+        : `${cleanedDraft}\n\nAdditional requirements: clarify the goal and scope boundaries (including what is out of scope), and provide real verifiable output evidence before wrapping up.`
       : '';
     return {
       template: 'rewrite',
-      summary: `已按「${strategyName}」补全目标、边界与验收要求，保留原意与命令路径。`,
+      summary: zh
+        ? `已按「${strategyName}」补全目标、边界与验收要求，保留原意与命令路径。`
+        : `Clarified goals, boundaries, and verification criteria using "${strategyName}" while preserving original intent and command paths.`,
       draft: rewritten,
-      changes: ['保留原意与命令/路径原文', '补全范围边界与验收标准', '补充真实输出证据要求'],
+      changes: zh
+        ? ['保留原意与命令/路径原文', '补全范围边界与验收标准', '补充真实输出证据要求']
+        : [
+            'Preserved original intent and verbatim commands/paths',
+            'Added explicit scope boundaries and acceptance criteria',
+            'Requested real verifiable output evidence',
+          ],
       terms: [],
       options: [],
       sections: [],
@@ -360,27 +372,49 @@ function buildDemoAdvisorFallback(
   if (template === 'options') {
     return {
       template: 'options',
-      summary: `基于最近 ${contextCount} 条对话，当前最容易卡在目标范围与验证口径尚未对齐。`,
+      summary: zh
+        ? `基于最近 ${contextCount} 条对话，当前最容易卡在目标范围与验证口径尚未对齐。`
+        : `Based on the last ${contextCount} messages, the main blocker is unaligned scope boundaries and verification criteria.`,
       draft: '',
       changes: [],
-      terms: [
-        { term: '范围边界', explanation: '明确这一轮只做哪部分、哪些明确先不做，避免越改越大。' },
-        { term: '真证据', explanation: '实际运行命令、接口或页面后的真实输出，而不是口头确认。' },
-      ],
-      options: [
-        {
-          id: 'opt-a',
-          label: '先对齐目标和边界',
-          prompt: '先别动手，用大白话复述你理解的目标、这次不做什么，以及验收标准，有歧义只问 1 个关键问题。',
-          rationale: '防止方向偏差，确认后再动手成本最低。',
-        },
-        {
-          id: 'opt-b',
-          label: '排查当前假设和风险',
-          prompt: '把我们现在默认成立的关键前提列出来，指出最容易出错的 2 个地方并给出最小验证办法。',
-          rationale: '先验证前提再继续推进，避免反复试错。',
-        },
-      ],
+      terms: zh
+        ? [
+            { term: '范围边界', explanation: '明确这一轮只做哪部分、哪些明确先不做，避免越改越大。' },
+            { term: '真证据', explanation: '实际运行命令、接口或页面后的真实输出，而不是口头确认。' },
+          ]
+        : [
+            { term: 'Scope boundary', explanation: 'Explicitly state what is in scope and out of scope for this round to prevent scope creep.' },
+            { term: 'Real evidence', explanation: 'Actual command, API, or UI verification output rather than verbal assurances.' },
+          ],
+      options: zh
+        ? [
+            {
+              id: 'opt-a',
+              label: '先对齐目标和边界',
+              prompt: '先别动手，用大白话复述你理解的目标、这次不做什么，以及验收标准，有歧义只问 1 个关键问题。',
+              rationale: '防止方向偏差，确认后再动手成本最低。',
+            },
+            {
+              id: 'opt-b',
+              label: '排查当前假设和风险',
+              prompt: '把我们现在默认成立的关键前提列出来，指出最容易出错的 2 个地方并给出最小验证办法。',
+              rationale: '先验证前提再继续推进，避免反复试错。',
+            },
+          ]
+        : [
+            {
+              id: 'opt-a',
+              label: 'Align goal and scope first',
+              prompt: 'Before editing anything, restate the goal, what is out of scope, and the acceptance criteria in plain language. Ask only 1 key question if anything is ambiguous.',
+              rationale: 'Prevents wasted effort by aligning direction before implementation.',
+            },
+            {
+              id: 'opt-b',
+              label: 'Surface assumptions and risks',
+              prompt: 'List the key assumptions we are relying on right now, point out the 2 riskiest failure modes, and suggest the smallest check to verify them.',
+              rationale: 'Validates core premises early and avoids trial-and-error loops.',
+            },
+          ],
       sections: [],
       suggestedFollowUp: '',
       noHistory: false,
@@ -390,17 +424,27 @@ function buildDemoAdvisorFallback(
   }
   return {
     template: 'explain',
-    summary: `基于最近 ${contextCount} 条对话的核心结论：先聚焦当前主线问题，确认关键决策后再执行。`,
+    summary: zh
+      ? `基于最近 ${contextCount} 条对话的核心结论：先聚焦当前主线问题，确认关键决策后再执行。`
+      : `Summary from the last ${contextCount} messages: focus on the primary blocker and confirm key decisions before executing.`,
     draft: '',
     changes: [],
     terms: [],
     options: [],
-    sections: [
-      { title: '已完成', items: ['已读取当前会话上下文并完成只读梳理'] },
-      { title: '卡在哪', items: ['关键边界或验证口径尚需进一步确认'] },
-      { title: '等我拍板的决定', items: ['确认下一步优先级以及是否先做最小验证'] },
-    ],
-    suggestedFollowUp: '请用一句话告诉我目前最需要我先拍板的是哪一件事？',
+    sections: zh
+      ? [
+          { title: '已完成', items: ['已读取当前会话上下文并完成只读梳理'] },
+          { title: '卡在哪', items: ['关键边界或验证口径尚需进一步确认'] },
+          { title: '等我拍板的决定', items: ['确认下一步优先级以及是否先做最小验证'] },
+        ]
+      : [
+          { title: 'Done', items: ['Reviewed the current session context in read-only mode'] },
+          { title: 'Blocked on', items: ['Scope boundaries or verification criteria still need confirmation'] },
+          { title: 'Decisions needed', items: ['Confirm next priority and whether to run a minimal verification first'] },
+        ],
+    suggestedFollowUp: zh
+      ? '请用一句话告诉我目前最需要我先拍板的是哪一件事？'
+      : 'In one sentence, what is the single decision you need from me first?',
     noHistory: false,
     strategies: [],
     highRisk: false,
@@ -1476,12 +1520,17 @@ export async function handleLocalRoute(
       assistantOnly,
     });
 
+    const locale = typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : 'zh';
+    const zh = isZhLocale(locale);
+    const timeoutErrMsg = zh
+      ? '参谋生成超时（25s），请重试'
+      : 'Advisor generation timed out (25s); please retry';
     const needsContextOnly =
       matchedStrategy?.inputPolicy === 'last-assistant' || matchedStrategy?.inputPolicy === 'long-context';
     if (requiresHistory && bounded.includedCount === 0 && (needsContextOnly || !draft.trim())) {
       sendJson(res, 200, {
         template,
-        summary: '暂无上文',
+        summary: zh ? '暂无上文' : 'No conversation history yet',
         strategies: [],
         draft: '',
         changes: [],
@@ -1498,7 +1547,7 @@ export async function handleLocalRoute(
       return true;
     }
 
-    const prompt = buildAdvisorPrompt({
+    const messages = buildAdvisorMessages({
       strategy: strategyPrompt,
       template,
       draft,
@@ -1508,6 +1557,7 @@ export async function handleLocalRoute(
       perMessageMaxChars,
       assistantOnly,
       style: cfg.advisorStrategyStyle,
+      locale: typeof body.locale === 'string' && body.locale.trim() ? body.locale.trim() : undefined,
     });
 
     const abort = new AbortController();
@@ -1518,6 +1568,7 @@ export async function handleLocalRoute(
       timedOut = true;
       abort.abort();
     }, timeoutMs);
+    timeout.unref?.();
     const onClose = () => {
       if (!res.writableEnded) {
         clientAborted = true;
@@ -1531,7 +1582,7 @@ export async function handleLocalRoute(
       if (!deps.router.isDemoForced() && deps.router.hasRealConfiguredKey()) {
         for await (const { event } of deps.router.streamWithFallback(
           agentId,
-          { messages: [{ role: 'system', content: prompt }], signal },
+          { messages, signal },
           'suggestionsEnhanced',
         )) {
           if (event.type === 'discard-prefix-as-reasoning') raw = '';
@@ -1541,7 +1592,7 @@ export async function handleLocalRoute(
     } catch (error) {
       if (clientAborted) return true;
       if (timedOut || (error instanceof Error && error.name === 'AbortError')) {
-        throw new HttpError(504, '参谋生成超时（25s），请重试');
+        throw new HttpError(504, timeoutErrMsg);
       }
       throw error;
     } finally {
@@ -1551,13 +1602,13 @@ export async function handleLocalRoute(
 
     if (clientAborted || res.writableEnded) return true;
     if (timedOut) {
-      throw new HttpError(504, '参谋生成超时（25s），请重试');
+      throw new HttpError(504, timeoutErrMsg);
     }
 
     const cleanedRaw = stripThinkTagBlocks(raw).trim();
     const result: AdvisorResultView = cleanedRaw
       ? parseAdvisorResult(cleanedRaw, template)
-      : buildDemoAdvisorFallback(template, draft, strategyName, bounded.includedCount);
+      : buildDemoAdvisorFallback(template, draft, strategyName, bounded.includedCount, locale);
     if (template === 'rewrite' && !result.draft && draft) {
       result.draft = stripBareMarkdownForRewrite(draft);
     }

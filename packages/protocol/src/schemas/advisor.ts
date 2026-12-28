@@ -699,7 +699,7 @@ function templateSchemaInstructions(template: AdvisorResultViewKind): string {
   return 'Return ONLY JSON: {"template":"explain","summary":"<plain-language conclusion>","sections":[{"title":"<section title>","items":["<bullet 1>","<bullet 2>"]}],"suggestedFollowUp":"<optional single follow-up question or empty string>"}';
 }
 
-export function buildAdvisorPrompt(input: {
+export interface AdvisorPromptInput {
   protectedPrefix?: string;
   strategy: string;
   template?: AdvisorResultViewKind;
@@ -710,7 +710,13 @@ export function buildAdvisorPrompt(input: {
   perMessageMaxChars?: number;
   assistantOnly?: boolean;
   style?: string;
-}): string {
+  locale?: string;
+}
+
+export function buildAdvisorMessages(input: AdvisorPromptInput): [
+  { role: 'system'; content: string },
+  { role: 'user'; content: string },
+] {
   const template: AdvisorResultViewKind = input.template ?? 'rewrite';
   const bounded = boundAdvisorContextDetailed(input.context, {
     maxEntries: input.maxContextEntries,
@@ -719,18 +725,31 @@ export function buildAdvisorPrompt(input: {
     assistantOnly: input.assistantOnly,
   });
   const prefix = [PROTECTED_ADVISOR_SYSTEM_LAYER, input.protectedPrefix?.trim()].filter(Boolean).join('\n');
-  const draftBlock = input.draft?.trim() ? `Current user draft:\n${input.draft.trim()}` : 'Current user draft: (empty)';
-  return [
+  const systemContent = [
     prefix,
     templateSchemaInstructions(template),
     `=== USER STRATEGY PROMPT (APPENDED AFTER PROTECTED LAYER) ===\n${input.strategy.trim()}`,
     `Style: ${input.style ?? 'poteto'}`,
+    input.locale?.trim() ? `Language: ${input.locale.trim()}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+  const draftBlock = input.draft?.trim() ? `Current user draft:\n${input.draft.trim()}` : 'Current user draft: (empty)';
+  const userContent = [
     draftBlock,
     `Recent conversation context (${bounded.includedCount} messages):\n${
       bounded.entries.length ? bounded.entries.map((e) => `${e.role}: ${e.content}`).join('\n') : '(none)'
     }`,
-  ]
-    .filter(Boolean)
+  ].join('\n\n');
+  return [
+    { role: 'system', content: systemContent },
+    { role: 'user', content: userContent },
+  ];
+}
+
+export function buildAdvisorPrompt(input: AdvisorPromptInput): string {
+  return buildAdvisorMessages(input)
+    .map((m) => m.content)
     .join('\n\n');
 }
 

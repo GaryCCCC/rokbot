@@ -1645,7 +1645,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ? []
       : draft.attachments.filter((a) => a.status === 'ready' && a.committedPath);
     if (!trimmed && readyAttachments.length === 0) return;
-    if (draft.attachments.some((a) => a.status === 'uploading')) return;
+    if (!isOverride && draft.attachments.some((a) => a.status === 'uploading')) return;
 
     const quotePrefix =
       !isOverride && draft.quote

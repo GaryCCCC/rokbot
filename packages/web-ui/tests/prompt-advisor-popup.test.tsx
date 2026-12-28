@@ -955,4 +955,48 @@ describe('PromptAdvisorPopup & Safety (M3)', () => {
     await waitFor(() => expect(screen.getByTestId('advisor-toolbar')).toBeInTheDocument());
     expect(screen.queryByTestId('advisor-undo-banner')).toBeNull();
   });
+
+  it('allows overrideText sendMessage even while main draft has an uploading attachment, without clearing main draft', async () => {
+    const agent = makeAgent('bot-a', 'BotA');
+    useRosterStore.setState({ agents: [agent], selectedAgentId: agent.id });
+    const sendPromptSpy = vi.spyOn(api, 'sendPrompt').mockResolvedValue({ ok: true } as any);
+
+    useChatStore.setState((s) => ({
+      draftByAgent: {
+        ...s.draftByAgent,
+        [agent.id]: {
+          text: '主输入框未发送草稿',
+          attachments: [
+            {
+              id: 'att-uploading-1',
+              name: 'large-video.mp4',
+              size: 1024,
+              mimeType: 'video/mp4',
+              status: 'uploading',
+              progress: 40,
+            },
+          ],
+          updatedAt: Date.now(),
+        },
+      },
+    }));
+
+    // Normal draft send is still blocked while main draft attachment is uploading
+    await useChatStore.getState().sendMessage(agent.id);
+    expect(sendPromptSpy).not.toHaveBeenCalled();
+
+    // Override direct-send (shortcut / advisor) bypasses main draft uploading attachment and preserves draft
+    await useChatStore.getState().sendMessage(agent.id, {
+      overrideText: '帮我确认一下关键边界',
+      clearDraft: false,
+    });
+    expect(sendPromptSpy).toHaveBeenCalledTimes(1);
+    expect(sendPromptSpy.mock.calls[0]?.[0]).toMatchObject({
+      agentId: agent.id,
+      prompt: '帮我确认一下关键边界',
+      clearDraft: false,
+    });
+    expect(useChatStore.getState().draftByAgent[agent.id]?.text).toBe('主输入框未发送草稿');
+    expect(useChatStore.getState().draftByAgent[agent.id]?.attachments).toHaveLength(1);
+  });
 });

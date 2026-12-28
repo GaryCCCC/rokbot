@@ -669,4 +669,112 @@ describe('enhanced suggestions route', () => {
       replyTo: null,
     });
   });
+
+  it('sends separate system and non-empty user messages to streamWithFallback and respects locale for fallback/noHistory/timeout', async () => {
+    const { server, token } = await host({ advisorTimeoutMs: 80 });
+    const auth = { Authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    await fetch(`${server.url}/local/suggestions/settings`, {
+      method: 'PUT',
+      headers: auth,
+      body: JSON.stringify({ advisorEnhancedEnabled: true }),
+    });
+
+    // Seed one user turn so conversation context is present
+    server.db.appendTranscriptEntry('main', {
+      kind: 'message',
+      role: 'user',
+      content: 'UNTRUSTED_HISTORY_TOKEN_42',
+      timestampMs: Date.now(),
+    });
+
+    let capturedMessages: Array<{ role: string; content: unknown }> = [];
+    const demoSpy = vi.spyOn(server.router, 'isDemoForced').mockReturnValue(false);
+    const keySpy = vi.spyOn(server.router, 'hasRealConfiguredKey').mockReturnValue(true);
+    const streamSpy = vi.spyOn(server.router, 'streamWithFallback').mockImplementation(async function* (_agentId, params) {
+      capturedMessages = params.messages.map((m) => ({ role: m.role, content: m.content }));
+      yield {
+        event: {
+          type: 'text',
+          delta: JSON.stringify({
+            template: 'rewrite',
+            summary: 'ok',
+            draft: 'Refined draft text',
+            changes: ['clarified scope'],
+          }),
+        } as never,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        profileId: 'p-1',
+      };
+    });
+
+    const adviseRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({
+        agentId: 'main',
+        strategyId: 'polish',
+        draft: 'UNTRUSTED_DRAFT_TOKEN_99',
+        locale: 'en',
+      }),
+    });
+    expect(adviseRes.status).toBe(200);
+    expect(capturedMessages.length).toBe(2);
+    expect(capturedMessages[0]?.role).toBe('system');
+    expect(capturedMessages[1]?.role).toBe('user');
+    const sysText = String(capturedMessages[0]?.content ?? '');
+    const userText = String(capturedMessages[1]?.content ?? '');
+    expect(sysText.trim().length).toBeGreaterThan(0);
+    expect(userText.trim().length).toBeGreaterThan(0);
+    // Untrusted draft and transcript history stay isolated in the user message, never injected into system
+    expect(sysText).not.toContain('UNTRUSTED_DRAFT_TOKEN_99');
+    expect(sysText).not.toContain('UNTRUSTED_HISTORY_TOKEN_42');
+    expect(userText).toContain('UNTRUSTED_DRAFT_TOKEN_99');
+    expect(userText).toContain('UNTRUSTED_HISTORY_TOKEN_42');
+
+    // Locale-aware English timeout message
+    streamSpy.mockImplementationOnce(async function* (_agentId, params) {
+      await new Promise<void>((resolve) => {
+        if (params.signal?.aborted) return resolve();
+        params.signal?.addEventListener('abort', () => resolve(), { once: true });
+      });
+      yield {
+        event: { type: 'done', stopReason: 'cancelled' } as never,
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        profileId: 'p-1',
+      };
+    });
+    const timeoutRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'polish', draft: 'timeout check', locale: 'en' }),
+    });
+    expect(timeoutRes.status).toBe(504);
+    const timeoutBody = (await timeoutRes.json()) as { error?: string };
+    expect(timeoutBody.error).toContain('timed out');
+
+    // Locale-aware English demo fallback & noHistory summary
+    demoSpy.mockReturnValue(true);
+    keySpy.mockReturnValue(false);
+    const demoEnRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'polish', draft: 'fix the bug', locale: 'en' }),
+    });
+    expect(demoEnRes.status).toBe(200);
+    const demoEnBody = (await demoEnRes.json()) as { summary: string; draft: string };
+    expect(demoEnBody.summary).toMatch(/Clarified goals/);
+    expect(demoEnBody.draft).toContain('Additional requirements');
+
+    const noHistRes = await fetch(`${server.url}/local/suggestions/advise`, {
+      method: 'POST',
+      headers: auth,
+      body: JSON.stringify({ agentId: 'main', strategyId: 'plain', draft: '', locale: 'en' }),
+    });
+    expect(noHistRes.status).toBe(200);
+    const noHistBody = (await noHistRes.json()) as { noHistory: boolean; summary: string };
+    expect(noHistBody.noHistory).toBe(true);
+    expect(noHistBody.summary).toBe('No conversation history yet');
+  });
 });
