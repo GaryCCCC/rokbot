@@ -218,7 +218,7 @@ struct HomeView: View {
                     .ignoresSafeArea(edges: .bottom)
                     .allowsHitTesting(false)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 10) {
                         let isAdminRole = (session.hostProfile?.user?.role ?? "").lowercased() == "admin"
                         if isAdminRole {
                             Button {
@@ -257,6 +257,37 @@ struct HomeView: View {
                                 }
                             }
                             .accessibilityLabel(L10n.t("连接应用与 MCP", "Connectors & Apps"))
+                        }
+
+                        if !session.normalizedWorkbenchTabs.isEmpty {
+                            Button {
+                                RokBotHaptics.lightClick()
+                                session.openWorkbench(tabId: nil)
+                            } label: {
+                                LucideTerminalIcon(lineWidth: 2.0)
+                                    .foregroundStyle(p.textPrimary)
+                                    .frame(width: 20, height: 20)
+                                    .frame(width: 48, height: 48)
+                                    .rokBotGlassPill(in: Circle(), palette: p, scheme: scheme)
+                            }
+                            .buttonStyle(RokBotTactileButtonStyle())
+                            .contextMenu {
+                                ForEach(session.normalizedWorkbenchTabs) { tab in
+                                    Button {
+                                        session.openWorkbench(tabId: tab.id)
+                                    } label: {
+                                        let sym = tab.icon == "terminal" ? "terminal" : (tab.icon == "globe" ? "globe" : "desktopcomputer")
+                                        Label(tab.title.localized, systemImage: sym)
+                                    }
+                                }
+                                Divider()
+                                Button {
+                                    session.isPluginsPresented = true
+                                } label: {
+                                    Label(L10n.t("插件市场与扩展", "Plugins Marketplace"), systemImage: "puzzlepiece.extension")
+                                }
+                            }
+                            .accessibilityLabel(L10n.t("工作台", "Workbench"))
                         }
 
                         Button {
@@ -323,6 +354,9 @@ struct HomeView: View {
         .onAppear {
             if session.home.unreadFilter != .all {
                 session.home.setUnreadFilter(.all)
+            }
+            if session.pluginRuntime == nil {
+                Task { await session.refreshPluginRuntime() }
             }
             Task { await refreshFailedOutboxCount() }
         }
@@ -1436,7 +1470,7 @@ private struct PinnedTile<MenuContent: View>: View {
     }
 
     private var isTyping: Bool {
-        agent.isRunning || agent.isComposingMessage
+        agent.isRunning || agent.isComposingMessage || agent.hasActiveBackgroundWork
     }
 
     var body: some View {
@@ -1535,7 +1569,7 @@ private struct AgentChatPreview: View {
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(p.textPrimary)
                         .lineLimit(1)
-                    Text(agent.isRunning
+                    Text((agent.isRunning || agent.hasActiveBackgroundWork)
                          ? L10n.t("正在处理…", "Working…")
                          : (agent.isGroup ? L10n.t("群聊 · \(agent.memberIds.count) 位成员", "Group · \(agent.memberIds.count) members") : (agent.title.isEmpty ? "RokBot" : agent.title)))
                         .font(.system(size: 11.5))
@@ -2201,16 +2235,57 @@ private struct AgentListRow: View, Equatable {
                     } else if groupKey == .running {
                         ActivityLabel(text: previewText)
                     } else {
-                        Text(HomeRowPreviewCache.preview(
-                            agentId: agent.id,
-                            rawPreview: previewText,
-                            groupKey: groupKey,
-                            isDark: p.isDark,
-                            palette: p,
-                            weight: groupKey == .pending ? .medium : .regular
-                        ))
-                        .font(.system(size: 15.5))
-                        .lineLimit(1)
+                        let parsed = rowParsedPreview
+                        HStack(spacing: 4) {
+                            if let authorPrefix = groupAuthorPrefix {
+                                Text(authorPrefix)
+                                    .font(.system(size: RokBotType.listPreviewSize, weight: groupKey == .pending ? .medium : .regular))
+                                    .foregroundStyle(groupKey == .pending ? p.warning : p.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            if let mediaKind = parsed.mediaKind {
+                                HStack(spacing: 3) {
+                                    Image(systemName: mediaKind.systemImage)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text(
+                                        (parsed.mediaCount ?? 0) > 1
+                                            ? "\(mediaKind.label) ×\(parsed.mediaCount!)"
+                                            : mediaKind.label
+                                    )
+                                    .font(.system(size: 11, weight: .medium))
+                                }
+                                .foregroundStyle(p.textPrimary)
+                                .padding(.horizontal, 5)
+                                .frame(height: 18)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(p.bgSurface2)
+                                )
+                            }
+                            ForEach(Array(parsed.toneTags.enumerated()), id: \.offset) { _, tone in
+                                Text(tone)
+                                    .font(.system(size: 11).italic())
+                                    .foregroundStyle(p.textSecondary)
+                                    .padding(.horizontal, 4.5)
+                                    .frame(height: 17)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(p.bgSurface2.opacity(0.75))
+                                    )
+                            }
+                            if !parsed.body.isEmpty {
+                                Text(HomeRowPreviewCache.preview(
+                                    agentId: agent.id,
+                                    rawPreview: parsed.body,
+                                    groupKey: groupKey,
+                                    isDark: p.isDark,
+                                    palette: p,
+                                    weight: groupKey == .pending ? .medium : .regular
+                                ))
+                                .font(.system(size: 15.5))
+                                .lineLimit(1)
+                            }
+                        }
                     }
 
                     Spacer()
@@ -2228,6 +2303,55 @@ private struct AgentListRow: View, Equatable {
         .frame(minHeight: 82)
     }
 
+    private var groupAuthorPrefix: String? {
+        guard agent.isGroup,
+              let authorId = agent.lastMessageAuthorId,
+              let author = members.first(where: { $0.id == authorId }) else {
+            return nil
+        }
+        return "\(author.name):"
+    }
+
+    private var rowParsedPreview: ParsedRichPreview {
+        switch groupKey {
+        case .pending:
+            let baseRaw = agent.awaitingSummary ?? (agent.pendingAction?.kind == .approval
+                ? L10n.t("等待你的确认", "Waiting for your approval")
+                : L10n.t("等待你的回复", "Waiting for your reply"))
+            let parsed = PreviewRichParser.parse(baseRaw)
+            if parsed.body.isEmpty && parsed.mediaKind == nil {
+                return ParsedRichPreview(body: TranscriptNormaliser.stripMarkdownForPreview(baseRaw))
+            }
+            return parsed
+        case .running:
+            let body: String
+            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
+            if let prog = bestProg {
+                body = TranscriptNormaliser.stripMarkdownForPreview(prog)
+            } else {
+                let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)
+                body = raw.isEmpty ? L10n.t("正在处理…", "Working…") : "\(raw)…"
+            }
+            return ParsedRichPreview(body: body)
+        case .unread, .read:
+            let parsed = agent.parsedRichPreview
+            if parsed.mediaKind != nil || !parsed.toneTags.isEmpty || !parsed.body.isEmpty {
+                return parsed
+            }
+            if agent.isGroup {
+                return ParsedRichPreview(body: L10n.t("群聊", "Group Chat"))
+            } else if !agent.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ParsedRichPreview(body: agent.title)
+            } else if !agent.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return ParsedRichPreview(body: TranscriptNormaliser.stripMarkdownForPreview(agent.description))
+            } else {
+                return ParsedRichPreview(body: L10n.t("开始对话", "Start a conversation"))
+            }
+        }
+    }
+
     private var rowPreview: String {
         let formatted: String
         switch groupKey {
@@ -2237,7 +2361,10 @@ private struct AgentListRow: View, Equatable {
                 : L10n.t("等待你的回复", "Waiting for your reply"))
             formatted = TranscriptNormaliser.stripMarkdownForPreview(baseRaw)
         case .running:
-            if let prog = agent.progressText, !prog.isEmpty {
+            let bestProg = agent.activeProgress?.workersPreview.first?.activity.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.activeProgress?.currentStep.flatMap({ $0.isEmpty ? nil : $0 })
+                ?? agent.progressText.flatMap({ $0.isEmpty ? nil : $0 })
+            if let prog = bestProg {
                 formatted = TranscriptNormaliser.stripMarkdownForPreview(prog)
             } else {
                 let raw = TranscriptNormaliser.stripMarkdownForPreview(agent.previewText)

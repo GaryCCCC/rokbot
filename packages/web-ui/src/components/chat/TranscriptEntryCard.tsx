@@ -24,6 +24,7 @@ import {
   RefreshCw,
   Reply,
   RotateCcw,
+  Share2,
   Smile,
   Sparkles,
   SquareCheck,
@@ -44,6 +45,12 @@ import {
 } from '@rokbot/protocol';
 import { resolveAvatarColorHex } from '@/lib/avatar-shapes';
 import { bi, formatExactClock } from '@/lib/i18n';
+import {
+  clearLinkFaviconCacheForTesting,
+  getSafeOrigin,
+  seedOriginFavicon,
+  useVerifiedFavicon,
+} from '@/lib/link-favicon';
 import { resolveEffectiveTheme } from '@/lib/theme';
 import {
   appendThumbnailWidthParam,
@@ -202,6 +209,7 @@ export function isLoneLinksMessage(text: string, urls: readonly string[]): boole
 
 export function clearLinkPreviewCacheForTesting(): void {
   linkPreviewCache.clear();
+  clearLinkFaviconCacheForTesting();
 }
 
 /** Parses incoming ProseMirror `entry.richText` JSON blocks cleanly into markdown/text. */
@@ -495,12 +503,21 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
   );
   const [loading, setLoading] = useState(() => !linkPreviewCache.has(url));
   const [failed, setFailed] = useState(false);
-  const [fallbackIconBroken, setFallbackIconBroken] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
+  const origin = useMemo(() => getSafeOrigin(url), [url]);
+  const { src: resolvedFaviconSrc, reportError: handleCardFaviconError } = useVerifiedFavicon(
+    origin,
+    preview?.faviconDataUrl,
+    { enabled: Boolean(origin), probe: Boolean(origin) },
+  );
 
   useEffect(() => {
     if (linkPreviewCache.has(url) && retrySeq === 0) {
-      setPreview(linkPreviewCache.get(url) ?? null);
+      const cached = linkPreviewCache.get(url) ?? null;
+      setPreview(cached);
+      if (origin && cached?.faviconDataUrl) {
+        seedOriginFavicon(origin, cached.faviconDataUrl);
+      }
       setLoading(false);
       return;
     }
@@ -512,6 +529,9 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
       .then((res) => {
         const p = res?.ok && res.preview ? res.preview : null;
         linkPreviewCache.set(url, p);
+        if (origin && p?.faviconDataUrl) {
+          seedOriginFavicon(origin, p.faviconDataUrl);
+        }
         if (!cancelled) {
           setPreview(p);
           setLoading(false);
@@ -526,7 +546,7 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
     return () => {
       cancelled = true;
     };
-  }, [url, retrySeq]);
+  }, [url, origin, retrySeq]);
 
   if (loading) {
     return (
@@ -546,17 +566,12 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
   if (failed || !preview || (!preview.title && !preview.description)) {
     if (!fallbackToCompactUrl) return null;
     let hostname = url;
-    let origin = '';
     try {
       const parsed = new URL(url);
       hostname = parsed.hostname.replace(/^www\./, '') || url;
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        origin = parsed.origin;
-      }
     } catch {
       // keep raw url
     }
-    const fallbackIconSrc = preview?.faviconDataUrl || (!fallbackIconBroken && origin ? `${origin}/favicon.ico` : '');
     void lang;
     return (
       <a
@@ -567,11 +582,11 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
         className={`mt-2 ${fullWidth ? 'w-full' : 'max-w-md'} rounded-[16px] border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] px-3.5 py-2.5 flex items-center justify-between gap-2 text-[13px] no-underline hover:bg-[var(--rok-bg-surface-2)]/60 transition`}
       >
         <span className="inline-flex items-center gap-2 min-w-0">
-          {fallbackIconSrc && (
+          {resolvedFaviconSrc && (
             <img
-              src={fallbackIconSrc}
+              src={resolvedFaviconSrc}
               alt=""
-              onError={() => setFallbackIconBroken(true)}
+              onError={handleCardFaviconError}
               className="w-4 h-4 rounded-[4px] shrink-0 object-contain"
             />
           )}
@@ -605,12 +620,15 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
             </div>
           )}
           <div className="flex items-center gap-1.5 text-[13px] text-[var(--rok-text-secondary)]">
-            {preview.faviconDataUrl && (
+            {resolvedFaviconSrc ? (
               <img
-                src={preview.faviconDataUrl}
+                src={resolvedFaviconSrc}
                 alt=""
+                onError={handleCardFaviconError}
                 className="w-3.5 h-3.5 rounded-[3px] shrink-0 object-contain"
               />
+            ) : (
+              <Globe className="w-3.5 h-3.5 shrink-0 text-[var(--rok-text-muted)]" />
             )}
             <span className="truncate">{preview.siteName || preview.hostname}</span>
             <ExternalLink className="w-2.5 h-2.5 shrink-0 opacity-60" />
@@ -629,15 +647,18 @@ const LinkPreviewCard: React.FC<{ url: string; fullWidth?: boolean; fallbackToCo
       className="mt-2 block max-w-md rounded-[24px] rok-squircle border border-[var(--rok-border-subtle)] bg-[var(--rok-bg-card)] hover:bg-[var(--rok-bg-surface-2)]/60 active:opacity-60 transition overflow-hidden no-underline text-left shadow-[0_4px_22px_rgba(0,0,0,0.035)] dark:shadow-none"
     >
       <div className="flex items-center gap-2.5 p-3.5">
-        {preview.faviconDataUrl && (
-          <div className="w-11 h-11 rounded-[8px] bg-[var(--rok-bg-surface-2)] flex items-center justify-center shrink-0 overflow-hidden">
+        <div className="w-11 h-11 rounded-[8px] bg-[var(--rok-bg-surface-2)] flex items-center justify-center shrink-0 overflow-hidden">
+          {resolvedFaviconSrc ? (
             <img
-              src={preview.faviconDataUrl}
+              src={resolvedFaviconSrc}
               alt=""
+              onError={handleCardFaviconError}
               className="w-full h-full object-cover"
             />
-          </div>
-        )}
+          ) : (
+            <Globe className="w-5 h-5 text-[var(--rok-text-muted)]" />
+          )}
+        </div>
         <div className="flex-1 min-w-0 space-y-0.5">
           {preview.title && (
             <div className="text-[15px] leading-[19px] font-semibold text-[var(--rok-text-primary)] line-clamp-2">
@@ -2289,9 +2310,16 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
   // Extract text content and attachments (supports legacy Host direct send-message images/files)
   let textContent = '';
   let isStreaming = false;
+  const rawEntryForVoiceMemo = entry as {
+    voice_memo?: boolean;
+    voiceMemo?: boolean;
+    message?: { voice_memo?: boolean; voiceMemo?: boolean };
+  };
   const isVoiceMemo = Boolean(
-    (entry as { voice_memo?: boolean; voiceMemo?: boolean }).voice_memo ??
-      (entry as { voiceMemo?: boolean }).voiceMemo,
+    rawEntryForVoiceMemo.voice_memo ??
+      rawEntryForVoiceMemo.voiceMemo ??
+      rawEntryForVoiceMemo.message?.voice_memo ??
+      rawEntryForVoiceMemo.message?.voiceMemo,
   );
   const attachments: ExtractedAttachment[] = useMemo(() => extractEntryAttachments(entry), [entry]);
 
@@ -2775,40 +2803,79 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
         : []),
     ];
     const pluginMessageActions: MessagePopoverAction[] = textContent.trim()
-      ? (pluginRuntime?.slots?.['chat.message.actions'] ?? [])
-          .filter((item) => Boolean(item.actionId))
-          .map((item, idx) => ({
-            id: `plugin-msg-${item.pluginId}-${item.slotDefId}`,
-            label: bi(item.title?.zh || item.title?.en || item.pluginId, item.title?.en || item.title?.zh || item.pluginId, lang),
-            icon: <Monitor className="w-4 h-4" />,
-            dividerBefore: idx === 0 && group1.length + group2.length > 0,
+      ? [
+          ...(pluginRuntime?.slots?.['chat.message.actions'] ?? [])
+            .filter((item) => Boolean(item.actionId))
+            .map((item, idx) => ({
+              id: `plugin-msg-${item.pluginId}-${item.slotDefId}`,
+              label: bi(item.title?.zh || item.title?.en || item.pluginId, item.title?.en || item.title?.zh || item.pluginId, lang),
+              icon: <Monitor className="w-4 h-4" />,
+              dividerBefore: idx === 0 && group1.length + group2.length > 0,
+              onSelect: () => {
+                void api
+                  .executePluginAction(item.pluginId, {
+                    actionId: item.actionId,
+                    slotId: item.slotDefId,
+                    agentId,
+                    payload: { text: textContent, ...(entry.id ? { entryId: entry.id } : {}) },
+                  })
+                  .then((res) => {
+                    if (res.openWorkbenchTab) {
+                      useUiStore.getState().openWorkbenchTab(res.openWorkbenchTab.tabId, {
+                        ...(res.openWorkbenchTab.machineId ? { machineId: res.openWorkbenchTab.machineId } : {}),
+                        ...(res.openWorkbenchTab.conversationId
+                          ? { conversationId: res.openWorkbenchTab.conversationId }
+                          : {}),
+                        ...(res.openWorkbenchTab.prompt ? { prompt: res.openWorkbenchTab.prompt } : {}),
+                        ...(res.openWorkbenchTab.handoffId ? { handoffId: res.openWorkbenchTab.handoffId } : {}),
+                      });
+                    }
+                    if (res.toast) {
+                      pushToast(bi(res.toast.zh || res.toast.en, res.toast.en || res.toast.zh, lang), 'success');
+                    }
+                  })
+                  .catch((err) => {
+                    pushToast(err instanceof Error ? err.message : bi('插件操作失败', 'Plugin action failed', lang), 'danger');
+                  });
+              },
+            })),
+          {
+            id: 'mcp-copy-handoff',
+            label: bi('复制跨工具交接 (MCP)', 'Copy MCP Handoff', lang),
+            icon: <Share2 className="w-4 h-4" />,
+            dividerBefore:
+              (pluginRuntime?.slots?.['chat.message.actions'] ?? []).filter((item) => Boolean(item.actionId)).length === 0 &&
+              group1.length + group2.length > 0,
             onSelect: () => {
               void api
-                .executePluginAction(item.pluginId, {
-                  actionId: item.actionId,
-                  slotId: item.slotDefId,
+                .createMcpHandoff({
                   agentId,
-                  payload: { text: textContent },
+                  entryId: entry.id || undefined,
+                  text: textContent,
+                  targetTool: 'external',
                 })
-                .then((res) => {
-                  if (res.openWorkbenchTab) {
-                    useUiStore.getState().openWorkbenchTab(res.openWorkbenchTab.tabId, {
-                      ...(res.openWorkbenchTab.machineId ? { machineId: res.openWorkbenchTab.machineId } : {}),
-                      ...(res.openWorkbenchTab.conversationId
-                        ? { conversationId: res.openWorkbenchTab.conversationId }
-                        : {}),
-                      ...(res.openWorkbenchTab.prompt ? { prompt: res.openWorkbenchTab.prompt } : {}),
-                    });
+                .then(async (res) => {
+                  const textToCopy = res.handoff.mcpPrompt || res.handoff.prompt;
+                  try {
+                    await navigator.clipboard.writeText(textToCopy);
+                  } catch {
+                    // ignore clipboard fallback
                   }
-                  if (res.toast) {
-                    pushToast(bi(res.toast.zh || res.toast.en, res.toast.en || res.toast.zh, lang), 'success');
-                  }
+                  pushToast(
+                    bi(
+                      `已复制交接指令 (${res.handoff.id})，可粘贴到 Antigravity / Cursor / Claude Code / Codex`,
+                      `Copied MCP handoff (${res.handoff.id}) for Antigravity / Cursor / Claude Code / Codex`,
+                      lang,
+                    ),
+                    'success',
+                  );
                 })
                 .catch((err) => {
-                  pushToast(err instanceof Error ? err.message : bi('插件操作失败', 'Plugin action failed', lang), 'danger');
+                  pushToast(err instanceof Error ? err.message : bi('生成交接单失败', 'Failed to create handoff', lang), 'danger');
                 });
             },
-          }))
+          },
+        ]
       : [];
 
     const group3 = group3Raw.map((a, idx) =>
@@ -3083,6 +3150,13 @@ const TranscriptEntryCardInner: React.FC<EntryCardProps> = ({
               cacheKey={`${agentId}:${cacheKey}`}
               sortOrder={sortOrder}
               lang={lang}
+              audioStatus={att.audioStatus}
+              audioError={att.audioError}
+              onRetrySynthesis={
+                entry.id
+                  ? () => api.retryVoiceMemo(agentId, entry.id!).then(() => undefined)
+                  : undefined
+              }
               onRequestTranscript={() => fetchVoiceMemoTranscript(att)}
               onDownload={streamUrl || att.path ? () => void handleDownloadFile(att) : undefined}
             />

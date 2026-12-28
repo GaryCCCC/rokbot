@@ -46,8 +46,9 @@ import type { ConnectorsManager } from '../connectors/manager.js';
 import type { OAuthPkceManager } from '../connectors/oauth.js';
 import { handleConnectorRoutes } from '../connectors/routes.js';
 import { getPluginEngine } from '../plugins/engine.js';
-import { ProactiveEngine } from '../kernel/proactive.js';
+import { ProactiveEngine, resolveEffectiveProactiveCallEnabled } from '../kernel/proactive.js';
 import type { AgyRuntimeContext } from '../plugins/agy-remote.js';
+import type { CodingWorkbenchRuntimeContext } from '../plugins/coding-workbench-remote.js';
 import { handlePluginRoutes } from '../plugins/routes.js';
 import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
@@ -196,6 +197,7 @@ export interface LocalDeps {
   voice: VoiceGateway;
   localExec?: LocalExecBridge;
   agyRuntime?: AgyRuntimeContext;
+  workbenchRuntime?: CodingWorkbenchRuntimeContext;
   oauth?: OAuthPkceManager;
   composio?: ComposioGatewayManager;
   modelOAuth?: ModelOAuthManager;
@@ -409,6 +411,7 @@ const DEFAULT_PROACTIVE_DEFAULTS = {
   enabled: true,
   mode: 'full' as 'off' | 'task_only' | 'full',
   personaAdapt: true,
+  proactiveCallEnabled: false,
   quietHours: { enabled: true, start: '22:30', end: '08:00' },
   maxDailyPerBot: 3,
   minIntervalMinutes: 60,
@@ -721,6 +724,10 @@ function readProactiveBotRow(
     enabled: Boolean(row.enabled),
     mode,
     styleOverride: typeof row.style_override === 'string' ? row.style_override : 'auto',
+    proactiveCallMode:
+      row.proactive_call_mode === 'on' || row.proactive_call_mode === 'off'
+        ? (row.proactive_call_mode as 'on' | 'off')
+        : ('inherit' as const),
     cooldownMinutes,
     ...(degradation ? { degradation } : {}),
     quietHours: {
@@ -762,6 +769,12 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
     ['auto', 'executive', 'companion', 'coach', 'researcher', 'concise'].includes(patch.styleOverride)
       ? patch.styleOverride
       : (cur?.styleOverride ?? 'auto');
+  const proactiveCallMode: 'inherit' | 'on' | 'off' =
+    patch.proactiveCallMode === 'inherit' || patch.proactiveCallMode === 'on' || patch.proactiveCallMode === 'off'
+      ? patch.proactiveCallMode
+      : typeof patch.proactiveCallEnabled === 'boolean'
+        ? (patch.proactiveCallEnabled ? 'on' : 'off')
+        : (cur?.proactiveCallMode ?? 'inherit');
   const cooldownMinutes =
     typeof patch.cooldownMinutes === 'number' && Number.isFinite(patch.cooldownMinutes)
       ? Math.max(0, Math.round(patch.cooldownMinutes))
@@ -800,13 +813,14 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
   db.db
     .prepare(
       `INSERT INTO proactive_configs (
-         agent_id, enabled, mode, style_override, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
+         agent_id, enabled, mode, style_override, proactive_call_mode, cooldown_minutes, quiet_hours_mode, quiet_hours_start,
          quiet_hours_end, time_zone, custom_hint, topics_json, max_daily_messages, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_id) DO UPDATE SET
          enabled = excluded.enabled,
          mode = excluded.mode,
          style_override = excluded.style_override,
+         proactive_call_mode = excluded.proactive_call_mode,
          cooldown_minutes = excluded.cooldown_minutes,
          quiet_hours_mode = excluded.quiet_hours_mode,
          quiet_hours_start = excluded.quiet_hours_start,
@@ -822,6 +836,7 @@ function upsertProactiveBotRow(db: HostDatabase, agentId: string, patch: Record<
       enabled ? 1 : 0,
       mode,
       styleOverride,
+      proactiveCallMode,
       cooldownMinutes,
       quietHoursMode,
       quietHoursStart,
@@ -1277,22 +1292,71 @@ export async function handleLocalRoute(
     return true;
   }
 
-  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact)?$/.exec(pathname);
+  const ctxWorkerMatch = /^\/local\/context\/([^/]+)\/workers\/(?:([^/]+)\/)?(compact|reset)$/.exec(pathname);
+  if (ctxWorkerMatch && method === 'POST') {
+    const agentId = decodeURIComponent(ctxWorkerMatch[1]!);
+    const subagentId = ctxWorkerMatch[2] ? decodeURIComponent(ctxWorkerMatch[2]) : undefined;
+    const action = ctxWorkerMatch[3]!;
+    deps.auth.assertAgentAccess(auth, agentId);
+    if (action === 'compact') {
+      if (!subagentId) {
+        sendJson(res, 200, await deps.kernel.compactAllWorkers(agentId));
+        return true;
+      }
+      sendJson(res, 200, await deps.kernel.compactWorkerContext(agentId, subagentId));
+      return true;
+    }
+    sendJson(res, 200, deps.kernel.resetWorkerContext(agentId, subagentId));
+    return true;
+  }
+
+  const ctxMatch = /^\/local\/context\/([^/]+)(\/compact|\/slim)?$/.exec(pathname);
   if (ctxMatch) {
     const agentId = decodeURIComponent(ctxMatch[1]!);
     if (ctxMatch[2] === '/compact' && method === 'POST') {
-      const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
       deps.auth.assertAgentAccess(auth, agentId);
-      sendJson(res, 200, await deps.kernel.compactContext(agentId, body.force !== false));
+      const rawScope = typeof body.scope === 'string' ? body.scope : 'main';
+      const scope = rawScope === 'workers' || rawScope === 'all' ? rawScope : 'main';
+      sendJson(
+        res,
+        200,
+        await deps.kernel.compactScopedContext(agentId, scope, {
+          force: body.force !== false,
+          ...(typeof body.resetIdleWorkers === 'boolean' ? { resetIdleWorkers: body.resetIdleWorkers } : {}),
+        }),
+      );
+      return true;
+    }
+    if (ctxMatch[2] === '/slim' && method === 'POST') {
+      const body = (await readJson(req, 32 * 1024).catch(() => ({}))) as Record<string, unknown>;
+      deps.auth.assertAgentAccess(auth, agentId);
+      sendJson(
+        res,
+        200,
+        await deps.kernel.slimLegacyContext(agentId, {
+          ...(typeof body.keepRecentMessages === 'number'
+            ? { keepRecentMessages: body.keepRecentMessages }
+            : {}),
+          ...(typeof body.archiveToSubagentHistory === 'boolean'
+            ? { archiveToSubagentHistory: body.archiveToSubagentHistory }
+            : {}),
+        }),
+      );
       return true;
     }
     if (!ctxMatch[2] && method === 'GET') {
       const includeItems = url.searchParams.get('includeItems') === '1';
       const category = url.searchParams.get('category') ?? 'all';
+      const workerId = url.searchParams.get('workerId') ?? undefined;
       sendJson(
         res,
         200,
-        deps.rpc.internalLocalApplicationRpc('rokbot.context.inspect', { agentId, includeItems, category }, auth),
+        deps.rpc.internalLocalApplicationRpc(
+          'rokbot.context.inspect',
+          { agentId, includeItems, category, ...(workerId ? { workerId } : {}) },
+          auth,
+        ),
       );
       return true;
     }
@@ -2063,6 +2127,9 @@ export async function handleLocalRoute(
       if (entry && isEntryDeletable(entry)) allowedIds.push(id);
     }
     const deletedIds = deps.db.deleteTranscriptEntries(agentId, allowedIds);
+    if (deletedIds.length > 0) {
+      deps.kernel.invalidateSentPrefixState(agentId);
+    }
     const remainingCount = deps.db.countTranscriptEntries(agentId);
     const updatedRec = deps.db.recomputeLastActivityAt(agentId) ?? rec;
 
@@ -2604,6 +2671,7 @@ export async function handleLocalRoute(
       cuaRelay: deps.cuaRelay,
       auth: deps.auth,
       agyRuntime: deps.agyRuntime,
+      workbenchRuntime: deps.workbenchRuntime,
     });
     if (handled) return true;
   }
@@ -2790,7 +2858,7 @@ export async function handleLocalRoute(
     const to = url.searchParams.get('to') ?? undefined;
     const scope = url.searchParams.get('scope') ?? undefined;
     const filters: Record<string, string> = {};
-    for (const k of ['model', 'provider', 'profile', 'kind', 'agent', 'user', 'status']) {
+    for (const k of ['model', 'provider', 'profile', 'kind', 'role', 'subagentId', 'agent', 'user', 'status']) {
       const v = url.searchParams.get(k);
       if (v) filters[k] = v;
     }
@@ -2837,6 +2905,12 @@ export async function handleLocalRoute(
         'cacheWrite',
         'total',
         'durationMs',
+        'ttftMs',
+        'generationMs',
+        'cacheHitRate',
+        'outputTokensPerSec',
+        'totalTokensPerSec',
+        'subagentId',
       ];
       const lines = [headers.join(',')];
       for (const r of report.requests.items) {
@@ -2959,6 +3033,21 @@ export async function handleLocalRoute(
     if (auth.user.role !== 'admin' && comp.userId && comp.userId !== auth.user.id) {
       throw forbidden('access denied to computer');
     }
+    const rawWait = Number(url.searchParams.get('waitMs') ?? 0);
+    const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? Math.min(25_000, Math.round(rawWait)) : 0;
+    if (waitMs > 0) {
+      const ac = new AbortController();
+      const onClose = () => ac.abort();
+      req.once('close', onClose);
+      try {
+        const commands = await deps.cuaRelay.waitForPending(compId, waitMs, ac.signal);
+        if (res.writableEnded || req.destroyed) return true;
+        sendJson(res, 200, { ok: true, computerId: compId, commands });
+      } finally {
+        req.off('close', onClose);
+      }
+      return true;
+    }
     const commands = deps.cuaRelay.pullPending(compId);
     sendJson(res, 200, { ok: true, computerId: compId, commands });
     return true;
@@ -3010,7 +3099,12 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
     const action = String(body.action ?? body.command ?? 'screenshot');
     const timeoutMs = typeof body.timeoutMs === 'number' ? body.timeoutMs : 15_000;
-    const result = await deps.cuaRelay.dispatchCommand(compId, action, body, timeoutMs, {
+    const { action: _a, command: _c, timeoutMs: _t, args: rawArgs, ...rest } = body;
+    const dispatchArgs =
+      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+        ? { ...rest, ...(rawArgs as Record<string, unknown>) }
+        : rest;
+    const result = await deps.cuaRelay.dispatchCommand(compId, action, dispatchArgs, timeoutMs, {
       userId: auth.user.id,
       role: auth.user.role,
     });
@@ -3073,8 +3167,9 @@ export async function handleLocalRoute(
           boxCuaReady = false;
         }
       }
+      const boxComputerId = endpoint ? 'boxd-primary' : 'local-virtual';
       extraComputers.push({
-        id: endpoint ? 'boxd-primary' : 'local-virtual',
+        id: boxComputerId,
         label: endpoint ? 'BoxD Execution Computer' : 'Local Host Computer',
         connected: boxConnected,
         platform: boxPlatform,
@@ -3082,7 +3177,7 @@ export async function handleLocalRoute(
         cuaReady: boxCuaReady,
         updatedAtMs: Date.now(),
         capabilities: endpoint ? ['gui', 'exec', 'files', 'vnc'] : ['gui', 'exec'],
-        localToolPermission: settings.localToolPermission ?? 'ask',
+        localToolPermission: resolveLocalToolPermission(settings, boxComputerId),
       });
     }
 
@@ -3272,7 +3367,7 @@ export async function handleLocalRoute(
   /* ------------------------- 57-63. Audio & Voice ------------------------- */
   if (pathname === '/local/audio/transcriptions' && method === 'POST') {
     const contentType = String(req.headers['content-type'] ?? '');
-    let lang = 'en';
+    let lang = '';
     let audioBuf: Buffer | null = null;
     let mimeType = 'audio/wav';
     let filename = 'recording.wav';
@@ -3297,7 +3392,7 @@ export async function handleLocalRoute(
       }
     } else {
       const body = (await readJson(req, 26 * 1024 * 1024)) as Record<string, unknown>;
-      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : 'en';
+      lang = typeof body.language === 'string' && body.language.trim() ? body.language.trim() : '';
       const b64 =
         typeof body.audioBase64 === 'string'
           ? body.audioBase64
@@ -3320,17 +3415,23 @@ export async function handleLocalRoute(
         audio: audioBuf,
         mimeType,
         filename,
-        language: lang,
+        language: lang || undefined,
         fetchImpl: deps.fetchImpl,
       });
       if (stt) {
-        sendJson(res, 200, { ok: true, text: stt.text, language: stt.language ?? lang, provider: stt.provider });
+        const resolvedLang = stt.language ?? (lang || undefined);
+        sendJson(res, 200, {
+          ok: true,
+          text: stt.text,
+          ...(resolvedLang ? { language: resolvedLang } : {}),
+          provider: stt.provider,
+        });
         return true;
       }
     }
 
     if (deps.kernel?.isDemoLlmMode() || process.env.ROKBOT_ALLOW_DEMO_STT === '1') {
-      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang });
+      sendJson(res, 200, { text: 'Transcribed audio sample.', duration: 1.2, language: lang || 'en' });
       return true;
     }
     sendJson(res, 503, {
@@ -3404,6 +3505,10 @@ export async function handleLocalRoute(
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
     const agentId = String(body.agentId ?? '');
     deps.auth.assertAgentAccess(auth, agentId);
+    const incomingCallId =
+      typeof body.incomingCallId === 'string' && body.incomingCallId.trim()
+        ? body.incomingCallId.trim()
+        : undefined;
     const sess = deps.voice.createSession({
       agentId,
       userId: auth.user.id,
@@ -3411,8 +3516,39 @@ export async function handleLocalRoute(
       audioProcessing: typeof body.audioProcessing === 'string' ? body.audioProcessing : 'native-aec-v1',
       voice: body.voice,
       origin,
+      incomingCallId,
     });
     sendJson(res, 200, sess);
+    return true;
+  }
+
+  if (pathname === '/local/voice/incoming' && method === 'GET') {
+    sendJson(res, 200, { ok: true, call: deps.voice.getActiveIncomingCallForUser(auth.user.id) });
+    return true;
+  }
+
+  const incRespMatch = /^\/local\/voice\/incoming\/([^/]+)\/respond$/.exec(pathname);
+  if (incRespMatch && method === 'POST') {
+    const callId = decodeURIComponent(incRespMatch[1]!);
+    const body = (await readJson(req, 8 * 1024)) as Record<string, unknown>;
+    const action = body.action === 'accept' || body.action === 'decline' ? body.action : null;
+    if (!action) throw badRequest('action must be "accept" or "decline"');
+    const result = deps.voice.respondToIncomingCall({
+      callId,
+      userId: auth.user.id,
+      action,
+      deviceId: auth.device?.id ?? null,
+    });
+    if (!result.ok) {
+      throw new HttpError(result.status, result.error);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      callId: result.call.callId,
+      status: result.call.status,
+      alreadyResolved: result.alreadyResolved,
+      call: result.call,
+    });
     return true;
   }
 
@@ -3454,6 +3590,25 @@ export async function handleLocalRoute(
       callId: typeof body.callId === 'string' ? body.callId : undefined,
     });
     sendJson(res, 200, replay);
+    return true;
+  }
+
+  if (pathname === '/local/voice/memo/retry' && method === 'POST') {
+    enforceMemberMediaQuota(deps.db, auth, 'voice');
+    const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' ? body.agentId.trim() : '';
+    const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : '';
+    if (!agentId || !entryId) {
+      sendJson(res, 400, { ok: false, error: 'agentId and entryId are required' });
+      return true;
+    }
+    deps.auth.assertAgentAccess(auth, agentId);
+    const result = deps.kernel.tools.retryVoiceMemoSynthesis(agentId, entryId, auth.user.id);
+    if (!result.ok) {
+      sendJson(res, result.statusCode ?? 400, { ok: false, error: result.error ?? 'Retry failed' });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, status: result.status, entry: result.entry });
     return true;
   }
 
@@ -3593,6 +3748,7 @@ export async function handleLocalRoute(
         'enabled',
         'mode',
         'personaAdapt',
+        'proactiveCallEnabled',
         'quietHours',
         'maxDailyPerBot',
         'minIntervalMinutes',
@@ -3617,6 +3773,7 @@ export async function handleLocalRoute(
             ? { mode: mapCanonicalProactiveMode(dPatch.mode) === 'inherit' ? defaults.mode : (mapCanonicalProactiveMode(dPatch.mode) as 'off' | 'task_only' | 'full') }
             : {}),
           ...(typeof dPatch.personaAdapt === 'boolean' ? { personaAdapt: dPatch.personaAdapt } : {}),
+          ...(typeof dPatch.proactiveCallEnabled === 'boolean' ? { proactiveCallEnabled: dPatch.proactiveCallEnabled } : {}),
           ...(dPatch.quietHours && typeof dPatch.quietHours === 'object'
             ? {
                 quietHours: {
@@ -3682,6 +3839,7 @@ export async function handleLocalRoute(
           enabled: botCfg.enabled,
           mode: botCfg.mode,
           styleOverride: botCfg.styleOverride,
+          proactiveCallMode: botCfg.proactiveCallMode,
           quietHours: botCfg.quietHours,
           customHint: botCfg.customHint,
           maxDailyMessages: botCfg.maxDailyMessages,
@@ -3693,6 +3851,13 @@ export async function handleLocalRoute(
       const persona = inferPersonaArchetype(ag, botCfg?.styleOverride !== 'auto' ? botCfg?.styleOverride : undefined);
       const effectiveMode =
         !defaults.enabled ? 'off' : !botCfg || botCfg.mode === 'inherit' ? defaults.mode : botCfg.mode;
+      const effectiveProactiveCallEnabled = ag.isGroup
+        ? false
+        : botCfg?.proactiveCallMode === 'on'
+          ? true
+          : botCfg?.proactiveCallMode === 'off'
+            ? false
+            : Boolean(defaults.proactiveCallEnabled);
       const effectiveMaxDaily = botCfg ? botCfg.maxDailyMessages : defaults.maxDailyPerBot;
       const qhEnabled =
         botCfg?.quietHours.mode === 'off'
@@ -3727,6 +3892,7 @@ export async function handleLocalRoute(
         persona,
         effective: {
           mode: effectiveMode,
+          proactiveCallEnabled: effectiveProactiveCallEnabled,
           maxDaily: effectiveMaxDaily,
           quietHours: { enabled: qhEnabled, start: qhStart, end: qhEnd },
         },
@@ -4129,7 +4295,29 @@ export async function handleLocalRoute(
   if (pathname === '/local/memory') {
     if (method === 'GET') {
       const mem = deps.db.getUserMemory(auth.user.id);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: mem.content, updatedAtMs: mem.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      const activeCount = items.filter((i) => i.status === 'active').length;
+      const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+      const pubCfg = deps.db.getMemoryConfigPublic();
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: mem.content,
+        entries: items,
+        activeCount,
+        archivedCount,
+        settings: {
+          enabled: pubCfg.enabled,
+          autoDreamEnabled: pubCfg.autoDreamEnabled,
+          externalProviderKind: pubCfg.externalProvider.provider,
+          externalProviderMode: pubCfg.externalProvider.mode,
+        },
+        updatedAtMs: mem.updatedAtMs,
+      });
       return true;
     }
     if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -4137,7 +4325,127 @@ export async function handleLocalRoute(
       const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
       if (content === null) throw badRequest('content must be a string');
       const saved = deps.db.setUserMemory(auth.user.id, content);
-      sendJson(res, 200, { ok: true, userId: auth.user.id, content: saved.content, updatedAtMs: saved.updatedAtMs });
+      const items = deps.db.listMemoryItems({
+        owners: [{ scope: 'user', ownerId: auth.user.id }],
+        status: 'all',
+        limit: 200,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        userId: auth.user.id,
+        content: saved.content,
+        entries: items,
+        activeCount: items.filter((i) => i.status === 'active').length,
+        archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+        updatedAtMs: saved.updatedAtMs,
+      });
+      return true;
+    }
+  }
+
+  if (pathname === '/local/memory/dream' && method === 'POST') {
+    const body = (await readJson(req, 16 * 1024).catch(() => ({}))) as Record<string, unknown>;
+    const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : undefined;
+    if (agentId) deps.auth.assertAgentAccess(auth, agentId);
+    const result = await deps.kernel.memoryExtractor.runDreamConsolidation({
+      agentId,
+      userId: auth.user.id,
+      force: body.force !== false,
+    });
+    sendJson(res, 200, result);
+    return true;
+  }
+
+  if (pathname === '/local/memory/items') {
+    if (method === 'GET') {
+      const scopeParam = url.searchParams.get('scope');
+      const agentId = url.searchParams.get('agentId');
+      const statusParam = url.searchParams.get('status') ?? 'all';
+      const categoryParam = url.searchParams.get('category') ?? undefined;
+      const limit = Math.min(300, Math.max(1, Number(url.searchParams.get('limit') ?? 200) || 200));
+      const owners: Array<{ scope: 'agent' | 'user'; ownerId: string }> = [];
+      if (agentId) {
+        deps.auth.assertAgentAccess(auth, agentId);
+        if (scopeParam !== 'user') owners.push({ scope: 'agent', ownerId: agentId });
+      }
+      if (scopeParam !== 'agent' || !agentId) {
+        owners.push({ scope: 'user', ownerId: auth.user.id });
+      }
+      const items = deps.db.listMemoryItems({
+        owners,
+        status: statusParam === 'active' || statusParam === 'archived' || statusParam === 'superseded' || statusParam === 'rejected'
+          ? statusParam
+          : 'all',
+        category: categoryParam,
+        limit,
+      });
+      sendJson(res, 200, { ok: true, items });
+      return true;
+    }
+    if (method === 'POST') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      if (!content) throw badRequest('content is required');
+      const scope: 'agent' | 'user' = body.scope === 'user' ? 'user' : 'agent';
+      const agentId = typeof body.agentId === 'string' && body.agentId.trim() ? body.agentId.trim() : '';
+      if (scope === 'agent') {
+        if (!agentId) throw badRequest('agentId is required for agent-scoped memory item');
+        deps.auth.assertAgentAccess(auth, agentId);
+      }
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const category = typeof body.category === 'string' && validCats.has(body.category)
+        ? (body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference')
+        : scope === 'user' ? 'preference' : 'fact';
+      const item = deps.kernel.memoryEngine.upsertItem({
+        scope,
+        ownerId: scope === 'user' ? auth.user.id : agentId,
+        category,
+        title: typeof body.title === 'string' ? body.title : '',
+        content,
+        tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
+        importance: typeof body.importance === 'number' ? body.importance : 1.0,
+        confidence: 1.0,
+        pinned: Boolean(body.pinned),
+        source: 'manual',
+      });
+      sendJson(res, 201, { ok: true, item });
+      return true;
+    }
+  }
+
+  const memItemMatch = /^\/local\/memory\/items\/([^/]+)$/.exec(pathname);
+  if (memItemMatch) {
+    const itemId = decodeURIComponent(memItemMatch[1]!);
+    const existing = deps.db.getMemoryItemById(itemId);
+    if (!existing) throw notFound(`memory item not found: ${itemId}`);
+    if (existing.scope === 'user') {
+      if (existing.ownerId !== auth.user.id && auth.user.role !== 'admin') throw forbidden('access denied');
+    } else {
+      deps.auth.assertAgentAccess(auth, existing.ownerId);
+    }
+    if (method === 'PATCH' || method === 'PUT') {
+      const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
+      const validCats = new Set(['profile', 'preference', 'feedback', 'project', 'fact', 'reference']);
+      const validStatuses = new Set(['active', 'superseded', 'archived', 'rejected']);
+      const updated = deps.db.updateMemoryItem(itemId, {
+        ...(typeof body.title === 'string' ? { title: body.title } : {}),
+        ...(typeof body.content === 'string' && body.content.trim() ? { content: body.content.trim() } : {}),
+        ...(typeof body.category === 'string' && validCats.has(body.category)
+          ? { category: body.category as 'profile' | 'preference' | 'feedback' | 'project' | 'fact' | 'reference' }
+          : {}),
+        ...(typeof body.status === 'string' && validStatuses.has(body.status)
+          ? { status: body.status as 'active' | 'superseded' | 'archived' | 'rejected' }
+          : {}),
+        ...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === 'string') } : {}),
+        ...(typeof body.importance === 'number' ? { importance: body.importance } : {}),
+        ...(typeof body.pinned === 'boolean' ? { pinned: body.pinned } : {}),
+      });
+      sendJson(res, 200, { ok: true, item: updated });
+      return true;
+    }
+    if (method === 'DELETE') {
+      deps.db.deleteMemoryItem(itemId);
+      sendJson(res, 200, { ok: true, id: itemId });
       return true;
     }
   }
@@ -4302,7 +4610,7 @@ export async function handleLocalRoute(
     }
   }
 
-  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory|\/tool-permissions|\/voice-nudge|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
+  const agentSubMatch = /^\/local\/agents\/([^/]+)(\/model|\/voice-model|\/memory(?:\/extract|\/settings)?|\/tool-permissions|\/voice-nudge|\/proactive-call|\/draft|\/proactive(?:\/test)?)?$/.exec(pathname);
   if (agentSubMatch) {
     const agentId = decodeURIComponent(agentSubMatch[1]!);
     const sub = agentSubMatch[2] ?? '';
@@ -4476,7 +4784,26 @@ export async function handleLocalRoute(
     if (sub === '/memory') {
       if (method === 'GET') {
         const mem = deps.db.getAgentMemory(agentId);
-        sendJson(res, 200, { ok: true, agentId, content: mem.content, entries: [], updatedAtMs: mem.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        const activeCount = items.filter((i) => i.status === 'active').length;
+        const archivedCount = items.filter((i) => i.status === 'archived' || i.status === 'superseded').length;
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: mem.content,
+          entries: items,
+          activeCount,
+          archivedCount,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: mem.updatedAtMs,
+        });
         return true;
       }
       if (method === 'PUT' || method === 'POST' || method === 'PATCH') {
@@ -4484,9 +4811,45 @@ export async function handleLocalRoute(
         const content = typeof body.content === 'string' ? body.content : typeof body.memory === 'string' ? body.memory : null;
         if (content === null) throw badRequest('content must be a string');
         const saved = deps.db.setAgentMemory(agentId, content);
-        sendJson(res, 200, { ok: true, agentId, content: saved.content, entries: [], updatedAtMs: saved.updatedAtMs });
+        const items = deps.db.listMemoryItems({
+          owners: [{ scope: 'agent', ownerId: agentId }],
+          status: 'all',
+          limit: 200,
+        });
+        const cursor = deps.db.getMemoryExtractionCursor(agentId);
+        sendJson(res, 200, {
+          ok: true,
+          agentId,
+          content: saved.content,
+          entries: items,
+          activeCount: items.filter((i) => i.status === 'active').length,
+          archivedCount: items.filter((i) => i.status === 'archived' || i.status === 'superseded').length,
+          learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId),
+          lastExtractedAtMs: cursor.lastExtractedAtMs || null,
+          lastDreamAtMs: cursor.lastDreamAtMs || null,
+          updatedAtMs: saved.updatedAtMs,
+        });
         return true;
       }
+    }
+
+    if (sub === '/memory/extract' && method === 'POST') {
+      const result = await deps.kernel.memoryExtractor.extractIncrementalForAgent(agentId, {
+        force: true,
+        source: 'manual_extract',
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (sub === '/memory/settings' && (method === 'PATCH' || method === 'PUT')) {
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      if (typeof body.learnEnabled !== 'boolean') {
+        throw badRequest('learnEnabled must be a boolean');
+      }
+      deps.db.setAgentMemoryLearnEnabled(agentId, body.learnEnabled);
+      sendJson(res, 200, { ok: true, agentId, learnEnabled: deps.db.isAgentMemoryLearnEnabled(agentId) });
+      return true;
     }
 
     if (!sub && method === 'PATCH') {
@@ -4622,6 +4985,35 @@ export async function handleLocalRoute(
       return true;
     }
 
+    if (sub === '/proactive-call' && method === 'POST') {
+      if (rec.isGroup) {
+        throw badRequest('Proactive voice calls are only supported for individual bots');
+      }
+      const body = (await readJson(req, 16 * 1024)) as Record<string, unknown>;
+      const isTest = body.test === true;
+      if (!isTest && !resolveEffectiveProactiveCallEnabled(deps.db, agentId, auth.user.id)) {
+        throw new HttpError(403, 'Proactive Bot calls are disabled in settings');
+      }
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+      const openingLine =
+        typeof body.openingLine === 'string' && body.openingLine.trim()
+          ? body.openingLine.trim()
+          : undefined;
+      const urgent = body.urgent === true;
+      const result = deps.voice.initiateIncomingCall({
+        agentId,
+        userId: auth.user.id,
+        reason: reason ?? (isTest ? `${rec.name} 正在向你发起测试通话` : undefined),
+        openingLine: openingLine ?? (isTest ? `你好，我是 ${rec.name}，这是一次主动来电测试，有什么我可以帮你的吗？` : undefined),
+        urgent,
+      });
+      if (!result.ok) {
+        throw new HttpError(result.status, result.error);
+      }
+      sendJson(res, 200, { ok: true, call: result.call });
+      return true;
+    }
+
     if (sub === '/proactive') {
       if (method === 'GET') {
         const cfg = readProactiveBotRow(deps.db, agentId);
@@ -4632,6 +5024,7 @@ export async function handleLocalRoute(
             enabled: false,
             mode: 'inherit',
             styleOverride: 'auto',
+            proactiveCallMode: 'inherit',
             cooldownMinutes: 60,
             quietHours: { mode: 'inherit', enabled: true },
             customHint: '',

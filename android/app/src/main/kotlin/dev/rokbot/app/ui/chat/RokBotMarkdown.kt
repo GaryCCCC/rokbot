@@ -20,6 +20,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -60,6 +61,8 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -130,6 +133,8 @@ import dev.rokbot.design.tokens.RokBotRadius
 import dev.rokbot.design.tokens.RokBotSize
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import kotlin.math.abs
@@ -270,6 +275,9 @@ val LocalTableHorizontalDragLock = staticCompositionLocalOf<MutableState<Boolean
 
 /** Optional in-app URL / deep-link router (`rokbot://`, `rokbot://`). Returns true if handled in-app. */
 val LocalInAppLinkHandler = compositionLocalOf<((String) -> Boolean)?> { null }
+
+/** Optional Host `/local/link-preview` fallback fetcher returning `faviconDataUrl` for inline link favicons. */
+val LocalLinkFaviconFallbackFetcher = staticCompositionLocalOf<(suspend (String) -> String?)?> { null }
 
 enum class MarkdownLinkKind {
     WEB,
@@ -756,6 +764,28 @@ fun resolveActivePluginDeepLink(
         target
     }
     return ResolvedPluginDeepLink(target = effectiveTarget, rule = rule)
+}
+
+private val BARE_PLUGIN_PATH_REGEX = Regex(
+    """/(?:plugins|plugin-ui)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|/local/plugins/[A-Za-z0-9._-]+/ui(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?"""
+)
+
+private val PLUGIN_CONVERSATION_SEG_REGEX = Regex("""/c/([A-Za-z0-9_-]{6,})""")
+
+fun formatFriendlyPluginLinkLabel(
+    resolved: ResolvedPluginDeepLink,
+    rawUrl: String,
+    isZh: Boolean
+): String {
+    val base = resolved.rule.resolveTitle(isZh).ifBlank {
+        when (resolved.rule.pluginId) {
+            "agy-remote" -> if (isZh) "反重力远程" else "Antigravity Remote"
+            "coding-workbench" -> if (isZh) "编码工作台" else "Coding Workbench"
+            else -> resolved.rule.pluginId
+        }
+    }
+    val convId = PLUGIN_CONVERSATION_SEG_REGEX.find(rawUrl)?.groupValues?.getOrNull(1)
+    return if (!convId.isNullOrBlank()) "$base · ${convId.take(8)}" else base
 }
 
 /**
@@ -1515,10 +1545,11 @@ fun SandRichInlineText(
         }
     }
 
+    val isZh = LocalIsChinese.current
     val built = remember(
         raw, textColor, linkColor, inlineCodeSize, mentionLookup, colors.isDark,
         findQuery, isActiveFindEntry, activeOccurrenceIndex, isUserBubble, includeFavicons,
-        activePluginDeepLinks
+        activePluginDeepLinks, isZh
     ) {
         val localMentions = LinkedHashMap<String, MentionTarget>()
         val localFavicons = LinkedHashMap<String, LinkFaviconTarget>()
@@ -1533,6 +1564,7 @@ fun SandRichInlineText(
             isUserBubble = isUserBubble,
             includeFavicons = includeFavicons,
             activePluginDeepLinks = activePluginDeepLinks,
+            isZh = isZh,
             outTargets = localMentions,
             outFavicons = localFavicons,
             outSkillIcons = localSkillIcons,
@@ -1907,31 +1939,108 @@ private fun InlineBotAvatarView(
     }
 }
 
-private object InlineFaviconCache {
-    private val cache = java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<ByteArray>>()
-    private val inflight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ByteArray?>>()
-    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
-    private val iconLinkRegex = Regex(
-        """<link\b[^>]*rel\s*=\s*["']?[^"'>]*(?:icon|apple-touch-icon)[^"'>]*["']?[^>]*>""",
-        RegexOption.IGNORE_CASE
+internal object InlineFaviconCache {
+    private const val MAX_ENTRIES = 128
+    private const val NEGATIVE_TTL_MS = 5 * 60_000L
+    private const val MAX_ICON_BYTES = 128 * 1024
+    private const val MAX_HTML_BYTES = 128 * 1024
+    private const val MAX_REDIRECTS = 5
+    private const val CHROME_MOBILE_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+
+    private data class CacheEntry(
+        val bitmap: ImageBitmap?,
+        val savedAtMs: Long
     )
-    private val hrefAttrRegex = Regex("""href\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
-    fun has(origin: String): Boolean = origin.isNotBlank() && cache.containsKey(origin)
-    fun peek(origin: String): ByteArray? = if (origin.isBlank()) null else cache[origin]?.orElse(null)
+    private val lock = Any()
+    private val cache = object : LinkedHashMap<String, CacheEntry>(MAX_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean =
+            size > MAX_ENTRIES
+    }
+    private val inflight = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<ImageBitmap?>>()
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    private val hostFallbackSemaphore = Semaphore(3)
+    private val httpClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .followRedirects(false)
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
 
-    suspend fun fetch(origin: String, pageUrl: String): ByteArray? {
+    private fun originKey(rawUrl: String): String {
+        val uri = runCatching { java.net.URI.create(rawUrl.trim()) }.getOrNull() ?: return ""
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") return ""
+        val authority = uri.authority ?: return ""
+        if (authority.isBlank()) return ""
+        return "$scheme://$authority"
+    }
+
+    private fun readFresh(origin: String): Pair<Boolean, ImageBitmap?> {
+        if (origin.isBlank()) return false to null
+        val now = System.currentTimeMillis()
+        synchronized(lock) {
+            val entry = cache[origin] ?: return false to null
+            if (entry.bitmap == null && now - entry.savedAtMs > NEGATIVE_TTL_MS) {
+                cache.remove(origin)
+                return false to null
+            }
+            return true to entry.bitmap
+        }
+    }
+
+    private fun put(origin: String, bitmap: ImageBitmap?) {
+        if (origin.isBlank()) return
+        synchronized(lock) {
+            cache[origin] = CacheEntry(bitmap = bitmap, savedAtMs = System.currentTimeMillis())
+        }
+    }
+
+    fun peek(origin: String): ImageBitmap? = readFresh(origin).second
+
+    fun seedFromDataUrl(url: String, faviconDataUrl: String?) {
+        if (faviconDataUrl.isNullOrBlank()) return
+        val origin = originKey(url)
+        if (origin.isBlank()) return
+        if (readFresh(origin).second != null) return
+        val decoded = FaviconDecoder.decodeDataUrlToBitmap(faviconDataUrl)?.asImageBitmap() ?: return
+        put(origin, decoded)
+    }
+
+    suspend fun fetch(
+        origin: String,
+        pageUrl: String,
+        hostFallback: (suspend (String) -> String?)? = null
+    ): ImageBitmap? {
         if (origin.isBlank()) return null
-        cache[origin]?.let { return it.orElse(null) }
+        val (hit, cached) = readFresh(origin)
+        if (hit) return cached
+
+        // Fast-path: reuse any already-cached LinkPreviewCard favicon for this URL.
+        val (_, lp) = LinkPreviewCache.get(pageUrl)
+        lp?.faviconDataUrl?.let { favData ->
+            val decoded = FaviconDecoder.decodeDataUrlToBitmap(favData)?.asImageBitmap()
+            if (decoded != null) {
+                put(origin, decoded)
+                return decoded
+            }
+        }
+
         val deferred = inflight.computeIfAbsent(origin) {
             scope.async {
                 try {
-                    val bytes = downloadImageBytes("$origin/favicon.ico")
-                        ?: extractIconUrlFromHead(pageUrl)?.let { downloadImageBytes(it) }
-                    cache[origin] = java.util.Optional.ofNullable(bytes)
-                    bytes
+                    val bitmap =
+                        downloadAndDecodeIcon("$origin/favicon.ico")
+                            ?: fetchHeadCandidatesAndDecode(pageUrl)
+                            ?: downloadAndDecodeIcon("$origin/apple-touch-icon.png")
+                            ?: downloadAndDecodeIcon("$origin/favicon.png")
+                            ?: fetchViaHostFallback(pageUrl, hostFallback)
+                    put(origin, bitmap)
+                    bitmap
                 } catch (_: Throwable) {
-                    cache[origin] = java.util.Optional.empty()
+                    put(origin, null)
                     null
                 } finally {
                     inflight.remove(origin)
@@ -1941,77 +2050,114 @@ private object InlineFaviconCache {
         return deferred.await()
     }
 
+    private suspend fun fetchViaHostFallback(
+        pageUrl: String,
+        hostFallback: (suspend (String) -> String?)?
+    ): ImageBitmap? {
+        if (hostFallback == null || !isSafePublicHttpUrl(pageUrl)) return null
+        val raw = runCatching {
+            hostFallbackSemaphore.withPermit {
+                withTimeoutOrNull(8_000L) { hostFallback(pageUrl) }
+            }
+        }.getOrNull()?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return when {
+            raw.startsWith("data:", ignoreCase = true) ->
+                FaviconDecoder.decodeDataUrlToBitmap(raw)?.asImageBitmap()
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) ->
+                downloadAndDecodeIcon(raw)
+            else -> null
+        }
+    }
+
     private fun isSafePublicHttpUrl(rawUrl: String): Boolean {
         val uri = runCatching { java.net.URI.create(rawUrl) }.getOrNull() ?: return false
         val scheme = uri.scheme?.lowercase().orEmpty()
         if (scheme != "http" && scheme != "https") return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
         val host = uri.host?.trim('[', ']')?.lowercase().orEmpty()
         if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return false
         if (host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")) return false
         return true
     }
 
-    private fun downloadImageBytes(rawUrl: String): ByteArray? {
-        if (!isSafePublicHttpUrl(rawUrl)) return null
-        val conn = (java.net.URL(rawUrl).openConnection() as? java.net.HttpURLConnection) ?: return null
-        return try {
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 RokBotFavicon/1.0")
-            if (conn.responseCode !in 200..299) return null
-            val ct = conn.contentType?.lowercase().orEmpty()
-            val isImage = ct.startsWith("image/") ||
-                (ct.contains("octet-stream") && rawUrl.substringBefore('?').lowercase().endsWith(".ico"))
-            if (!isImage) return null
-            val maxBytes = 128 * 1024
-            conn.inputStream.use { input ->
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(4096)
-                while (out.size() < maxBytes) {
-                    val n = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
+    private fun fetchBytesWithRedirects(
+        startUrl: String,
+        accept: String,
+        maxBytes: Int
+    ): Triple<String, String, ByteArray>? {
+        var current = startUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!isSafePublicHttpUrl(current)) return null
+            val req = okhttp3.Request.Builder()
+                .url(current)
+                .header("User-Agent", CHROME_MOBILE_UA)
+                .header("Accept", accept)
+                .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .get()
+                .build()
+            val result = runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code in setOf(301, 302, 303, 307, 308)) {
+                        val loc = resp.header("Location") ?: return@use null to null
+                        val next = runCatching { java.net.URL(java.net.URL(current), loc).toString() }.getOrNull()
+                        return@use next to null
+                    }
+                    if (!resp.isSuccessful) return@use null to null
+                    val body = resp.body ?: return@use null to null
+                    val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(4096)
+                    body.byteStream().use { input ->
+                        while (out.size() < maxBytes) {
+                            val n = input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    val bytes = out.toByteArray()
+                    null to (if (bytes.isNotEmpty()) Triple(current, ct, bytes) else null)
                 }
-                out.toByteArray().takeIf { it.isNotEmpty() }
+            }.getOrNull() ?: return null
+            val redirectTarget = result.first
+            val payload = result.second
+            if (payload != null) return payload
+            if (redirectTarget != null) {
+                current = redirectTarget
+                continue
             }
-        } catch (_: Throwable) {
-            null
-        } finally {
-            conn.disconnect()
+            return null
         }
+        return null
     }
 
-    private fun extractIconUrlFromHead(pageUrl: String): String? {
-        if (!isSafePublicHttpUrl(pageUrl)) return null
-        val conn = (java.net.URL(pageUrl).openConnection() as? java.net.HttpURLConnection) ?: return null
-        return try {
-            conn.instanceFollowRedirects = true
-            conn.connectTimeout = 3000
-            conn.readTimeout = 3000
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0 RokBotFavicon/1.0")
-            if (conn.responseCode !in 200..299) return null
-            val ct = conn.contentType?.lowercase().orEmpty()
-            if (ct.isNotBlank() && !ct.contains("html")) return null
-            val html = conn.inputStream.use { input ->
-                val buf = ByteArray(32 * 1024)
-                var read = 0
-                while (read < buf.size) {
-                    val n = input.read(buf, read, buf.size - read)
-                    if (n <= 0) break
-                    read += n
-                }
-                String(buf, 0, read, Charsets.UTF_8)
-            }
-            val match = iconLinkRegex.find(html) ?: return null
-            val href = hrefAttrRegex.find(match.value)?.groupValues?.getOrNull(1)?.trim() ?: return null
-            if (href.startsWith("data:") || href.startsWith("javascript:")) return null
-            runCatching { java.net.URL(java.net.URL(conn.url.toString()), href).toString() }.getOrNull()
-        } catch (_: Throwable) {
-            null
-        } finally {
-            conn.disconnect()
+    private fun downloadAndDecodeIcon(rawUrl: String): ImageBitmap? {
+        val hit = fetchBytesWithRedirects(
+            startUrl = rawUrl,
+            accept = "image/png,image/webp,image/jpeg,image/gif,image/x-icon,image/vnd.microsoft.icon,*/*;q=0.5",
+            maxBytes = MAX_ICON_BYTES
+        ) ?: return null
+        val (_, ct, bytes) = hit
+        if (ct.contains("svg") || ct.contains("text/html") || ct.contains("application/xhtml")) return null
+        return FaviconDecoder.decodeFaviconToBitmap(bytes)?.asImageBitmap()
+    }
+
+    private fun fetchHeadCandidatesAndDecode(pageUrl: String): ImageBitmap? {
+        val hit = fetchBytesWithRedirects(
+            startUrl = pageUrl,
+            accept = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+            maxBytes = MAX_HTML_BYTES
+        ) ?: return null
+        val (finalUrl, ct, bytes) = hit
+        if (ct.isNotBlank() && !ct.contains("html") && !ct.contains("xhtml")) return null
+        val html = String(bytes, Charsets.UTF_8)
+        val candidates = FaviconDecoder.extractHeadIconCandidates(html, finalUrl)
+        for (candidate in candidates.take(4)) {
+            if (candidate.equals("$finalUrl/favicon.ico", ignoreCase = true)) continue
+            val decoded = downloadAndDecodeIcon(candidate)
+            if (decoded != null) return decoded
         }
+        return null
     }
 }
 
@@ -2104,26 +2250,28 @@ private fun InlineLinkFaviconView(
                         if ((sch == "http" || sch == "https") && !u.authority.isNullOrBlank()) "$sch://${u.authority}" else ""
                     }.getOrDefault("")
                 }
-                var faviconBytes by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
-                LaunchedEffect(origin, cleanUrl) {
-                    if (origin.isNotBlank() && !InlineFaviconCache.has(origin)) {
-                        faviconBytes = InlineFaviconCache.fetch(origin, cleanUrl)
+                val hostFallback = LocalLinkFaviconFallbackFetcher.current
+                var faviconBitmap by remember(origin) { mutableStateOf(InlineFaviconCache.peek(origin)) }
+                LaunchedEffect(origin, cleanUrl, hostFallback) {
+                    if (origin.isNotBlank() && faviconBitmap == null) {
+                        faviconBitmap = InlineFaviconCache.fetch(origin, cleanUrl, hostFallback)
                     }
                 }
+                val bmp = faviconBitmap
                 Box(
                     modifier = Modifier
                         .size(18.dp)
-                        .clip(CircleShape),
+                        .clip(RoundedCornerShape(4.dp)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (faviconBytes != null) {
-                        AsyncImage(
-                            model = faviconBytes,
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .clip(CircleShape)
+                                .clip(RoundedCornerShape(4.dp))
                         )
                     } else {
                         Icon(
@@ -2170,6 +2318,7 @@ internal fun buildInlineAnnotatedString(
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
     activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
+    isZh: Boolean = false,
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -2188,6 +2337,7 @@ internal fun buildInlineAnnotatedString(
         isUserBubble = isUserBubble,
         includeFavicons = includeFavicons,
         activePluginDeepLinks = activePluginDeepLinks,
+        isZh = isZh,
         outTargets = outTargets,
         outFavicons = outFavicons,
         outSkillIcons = outSkillIcons,
@@ -2206,6 +2356,7 @@ internal fun buildInlineAnnotatedString(
     isUserBubble: Boolean = false,
     includeFavicons: Boolean = false,
     activePluginDeepLinks: List<ActivePluginDeepLinkRule> = emptyList(),
+    isZh: Boolean = false,
     outTargets: MutableMap<String, MentionTarget>,
     outFavicons: MutableMap<String, LinkFaviconTarget> = LinkedHashMap(),
     outSkillIcons: MutableMap<String, SkillChipIconTarget> = LinkedHashMap(),
@@ -2604,28 +2755,64 @@ internal fun buildInlineAnnotatedString(
             }
 
             // 4. Official 0.93x inline code (soft neutral pill, letterSpacing = 0)
+            //    When inline code wraps an active plugin-scoped route (e.g. `/plugins/agy-remote/c/<id>`),
+            //    render it as a clickable friendly link chip instead of dead gray monospace text.
             if (raw[i] == '`') {
                 val codeEnd = raw.indexOf('`', i + 1)
                 if (codeEnd in (i + 1) until end) {
                     flushPlain(i)
-                    val codeBg = if (isUserBubble) textColor.copy(alpha = 0.14f) else {
-                        if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF000000).copy(alpha = 0.055f)
-                    }
-                    val codeFg = if (isUserBubble) textColor else {
-                        if (isDark) Color(0xFFD4D4D8) else Color(0xFF52525B)
-                    }
-                    withStyle(
-                        baseStyle.merge(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = inlineCodeSize,
-                                letterSpacing = 0.sp,
-                                color = codeFg,
-                                background = codeBg
+                    val codeText = raw.substring(i + 1, codeEnd)
+                    val trimmedCode = codeText.trim()
+                    val matchedPluginCode = if (allowLinksAndFavicons && isPluginScopedUrl(trimmedCode)) {
+                        resolveActivePluginDeepLink(trimmedCode, activePluginDeepLinks)
+                    } else null
+                    if (matchedPluginCode != null) {
+                        val friendlyLabel = formatFriendlyPluginLinkLabel(matchedPluginCode, trimmedCode, isZh)
+                        val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(trimmedCode), trimmedCode, friendlyLabel))
+                        if (includeFavicons) {
+                            val favKey = "link_fav_${faviconCounter++}"
+                            outFavicons[favKey] = LinkFaviconTarget(favKey, trimmedCode)
+                            appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                            append('\u2060')
+                        }
+                        withLink(
+                            LinkAnnotation.Url(
+                                url = trimmedCode,
+                                styles = TextLinkStyles(
+                                    style = baseStyle.merge(
+                                        SpanStyle(
+                                            color = linkColor,
+                                            fontWeight = FontWeight.Medium,
+                                            textDecoration = TextDecoration.Underline
+                                        )
+                                    )
+                                ),
+                                linkInteractionListener = { onOpenUrl(trimmedCode) }
                             )
-                        )
-                    ) {
-                        append(raw.substring(i + 1, codeEnd))
+                        ) {
+                            append(friendlyLabel)
+                        }
+                        pop(metaIdx)
+                    } else {
+                        val codeBg = if (isUserBubble) textColor.copy(alpha = 0.14f) else {
+                            if (isDark) Color.White.copy(alpha = 0.08f) else Color(0xFF000000).copy(alpha = 0.055f)
+                        }
+                        val codeFg = if (isUserBubble) textColor else {
+                            if (isDark) Color(0xFFD4D4D8) else Color(0xFF52525B)
+                        }
+                        withStyle(
+                            baseStyle.merge(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = inlineCodeSize,
+                                    letterSpacing = 0.sp,
+                                    color = codeFg,
+                                    background = codeBg
+                                )
+                            )
+                        ) {
+                            append(codeText)
+                        }
                     }
                     i = codeEnd + 1
                     continue
@@ -2758,6 +2945,50 @@ internal fun buildInlineAnnotatedString(
                         }
                         i = tokenMatch.range.last + 1
                         continue
+                    }
+                }
+            }
+
+            // 8. Bare relative plugin routes (e.g. /plugins/agy-remote/c/<id>) when plugin is enabled
+            if (allowLinksAndFavicons && activePluginDeepLinks.isNotEmpty() && raw[i] == '/') {
+                val prevCh = raw.getOrNull(i - 1)
+                val validBoundary = prevCh == null || prevCh.isWhitespace() || prevCh in "(:;，。；：、（）「」『』【】\"'"
+                if (validBoundary) {
+                    val pm = BARE_PLUGIN_PATH_REGEX.matchAt(raw, i)
+                    if (pm != null && pm.range.last < end) {
+                        val candidate = pm.value.trimEnd('.', ',', ';', ':', ')', '。', '，', '；', '：', '）')
+                        val matched = resolveActivePluginDeepLink(candidate, activePluginDeepLinks)
+                        if (matched != null) {
+                            flushPlain(i)
+                            val friendlyLabel = formatFriendlyPluginLinkLabel(matched, candidate, isZh)
+                            val metaIdx = pushStringAnnotation(ROK_LINK_META_TAG, encodeLinkMeta(classifyMarkdownLinkKind(candidate), candidate, friendlyLabel))
+                            if (includeFavicons) {
+                                val favKey = "link_fav_${faviconCounter++}"
+                                outFavicons[favKey] = LinkFaviconTarget(favKey, candidate)
+                                appendInlineContent(id = favKey, alternateText = "\uFFFD")
+                                append('\u2060')
+                            }
+                            withLink(
+                                LinkAnnotation.Url(
+                                    url = candidate,
+                                    styles = TextLinkStyles(
+                                        style = baseStyle.merge(
+                                            SpanStyle(
+                                                color = linkColor,
+                                                fontWeight = FontWeight.Medium,
+                                                textDecoration = TextDecoration.Underline
+                                            )
+                                        )
+                                    ),
+                                    linkInteractionListener = { onOpenUrl(candidate) }
+                                )
+                            ) {
+                                append(friendlyLabel)
+                            }
+                            pop(metaIdx)
+                            i += candidate.length
+                            continue
+                        }
                     }
                 }
             }

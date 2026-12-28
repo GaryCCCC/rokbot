@@ -321,6 +321,45 @@ public actor RokBotHTTPClient {
         return AgentSummary(json: json)
     }
 
+    public func getSessionProjection(agentId: String) async -> SessionProjection? {
+        do {
+            let json = try await rpc("getSessionProjection", args: .object(["agentId": .string(agentId)]), timeout: 10)
+            return SessionProjection(json: json)
+        } catch {
+            return nil
+        }
+    }
+
+    @discardableResult
+    public func resolvePlanMode(agentId: String, decision: String, feedback: String = "") async -> Bool {
+        var args: [String: JSONValue] = [
+            "agentId": .string(agentId),
+            "decision": .string(decision),
+        ]
+        if !feedback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            args["feedback"] = .string(feedback)
+        }
+        do {
+            _ = try await rpc("resolvePlanMode", args: .object(args), timeout: 12)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    public func controlAgentGoal(agentId: String, action: String) async -> Bool {
+        do {
+            _ = try await rpc("controlAgentGoal", args: .object([
+                "agentId": .string(agentId),
+                "action": .string(action),
+            ]), timeout: 12)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func createAgent(name: String, title: String? = nil, description: String? = nil,
                             instructions: String? = nil,
                             avatarShape: String? = nil, avatarColor: String? = nil,
@@ -719,6 +758,10 @@ public actor RokBotHTTPClient {
 
     public func interruptAgentRun(id: String) async throws {
         _ = try await rpc("interruptAgentRun", args: .object(["id": .string(id)]))
+    }
+
+    public func cancelActiveTool(agentId: String) async throws {
+        _ = try await rpc("cancelActiveTool", args: .object(["agentId": .string(agentId)]))
     }
 
     public func startFreshConversation(id: String) async throws {
@@ -1984,17 +2027,80 @@ public actor RokBotHTTPClient {
         return QuickConnectResponse(json: json)
     }
 
-    public func getContextInspection(agentId: String, includeItems: Bool = false) async throws -> JSONValue {
+    public func getContextInspection(
+        agentId: String,
+        includeItems: Bool = false,
+        workerId: String? = nil
+    ) async throws -> JSONValue {
         let q = includeItems ? "1" : "0"
-        return try await getJSON("/local/context/\(urlEscaped(agentId))?includeItems=\(q)&category=all")
+        var path = "/local/context/\(urlEscaped(agentId))?includeItems=\(q)&category=all"
+        if let workerId, !workerId.isEmpty {
+            path += "&workerId=\(urlEscaped(workerId))"
+        }
+        return try await getJSON(path)
     }
 
-    public func compactContext(agentId: String, force: Bool = true) async throws -> JSONValue {
-        try await sendJSON(
+    public func compactContext(
+        agentId: String,
+        force: Bool = true,
+        scope: String? = nil,
+        resetIdleWorkers: Bool? = nil
+    ) async throws -> JSONValue {
+        var body: [String: JSONValue] = ["force": .bool(force)]
+        if let scope, !scope.isEmpty {
+            body["scope"] = .string(scope)
+        }
+        if let resetIdleWorkers {
+            body["resetIdleWorkers"] = .bool(resetIdleWorkers)
+        }
+        return try await sendJSON(
             "POST",
             path: "/local/context/\(urlEscaped(agentId))/compact",
-            body: .object(["force": .bool(force)]),
+            body: .object(body),
             timeout: 300
+        )
+    }
+
+    public func slimContext(agentId: String, keepRecentMessages: Int? = nil) async throws -> JSONValue {
+        var payload: [String: JSONValue] = [:]
+        if let keepRecentMessages {
+            payload["keepRecentMessages"] = .number(Double(keepRecentMessages))
+        }
+        return try await sendJSON(
+            "POST",
+            path: "/local/context/\(urlEscaped(agentId))/slim",
+            body: .object(payload),
+            timeout: 300
+        )
+    }
+
+    public func compactWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
+        let path: String
+        if let subagentId, !subagentId.isEmpty {
+            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/compact"
+        } else {
+            path = "/local/context/\(urlEscaped(agentId))/workers/compact"
+        }
+        return try await sendJSON(
+            "POST",
+            path: path,
+            body: .object([:]),
+            timeout: 180
+        )
+    }
+
+    public func resetWorkerContext(agentId: String, subagentId: String? = nil) async throws -> JSONValue {
+        let path: String
+        if let subagentId, !subagentId.isEmpty {
+            path = "/local/context/\(urlEscaped(agentId))/workers/\(urlEscaped(subagentId))/reset"
+        } else {
+            path = "/local/context/\(urlEscaped(agentId))/workers/reset"
+        }
+        return try await sendJSON(
+            "POST",
+            path: path,
+            body: .object([:]),
+            timeout: 60
         )
     }
 
@@ -2317,6 +2423,247 @@ public actor RokBotHTTPClient {
     public func issuePluginUiTicket(pluginId: String) async throws -> (ticket: String, url: String) {
         let json = try await sendJSON("POST", path: "/local/plugins/ui-ticket", body: .object(["pluginId": .string(pluginId)]))
         return (json["ticket"]?.text ?? "", json["url"]?.text ?? "/plugin-ui/\(urlEscaped(pluginId))/")
+    }
+
+    // MARK: - AGY Remote & Coding Workbench
+
+    public func listAgyMachines() async throws -> [AgyMachineInfo] {
+        let json = try await getJSON("/local/plugins/agy-remote/machines")
+        return (json["machines"]?.array ?? []).compactMap(AgyMachineInfo.init(json:))
+    }
+
+    public func getAgyLanPorts(machineId: String? = nil) async throws -> [AgyLanPortItem] {
+        var payload: [String: JSONValue] = [:]
+        if let machineId, !machineId.isEmpty { payload["machineId"] = .string(machineId) }
+        let res = try await executePluginAction(
+            pluginId: "agy-remote",
+            actionId: "lan.ports",
+            payload: payload.isEmpty ? nil : payload
+        )
+        return (res.data?["ports"]?.array ?? []).compactMap(AgyLanPortItem.init(json:))
+    }
+
+    public func toggleAgyCaffeinate(enabled: Bool, machineId: String? = nil) async throws -> Bool {
+        var payload: [String: JSONValue] = ["enabled": .bool(enabled)]
+        if let machineId, !machineId.isEmpty { payload["machineId"] = .string(machineId) }
+        let res = try await executePluginAction(
+            pluginId: "agy-remote",
+            actionId: "caffeinate",
+            payload: payload
+        )
+        return res.data?["enabled"]?.bool ?? enabled
+    }
+
+    public func listWorkbenchProxyMachines() async throws -> [WorkbenchProxyMachineInfo] {
+        let json = try await getJSON("/local/plugins/coding-workbench/proxy-machines")
+        return (json["machines"]?.array ?? []).compactMap(WorkbenchProxyMachineInfo.init(json:))
+    }
+
+    public func listWorkbenchMachines() async throws -> [WorkbenchMachineInfo] {
+        let json = try await getJSON("/local/plugins/coding-workbench/machines")
+        return (json["machines"]?.array ?? []).compactMap(WorkbenchMachineInfo.init(json:))
+    }
+
+    public func getWorkbenchSnapshot(machineId: String? = nil) async throws -> WorkbenchSnapshot {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let json = try await getJSON("/local/plugins/coding-workbench/snapshot\(qs)")
+        return WorkbenchSnapshot(json: json)
+    }
+
+    public func detectWorkbenchEngines(machineId: String? = nil, force: Bool = true) async throws -> [WorkbenchEngineInfo] {
+        var body: [String: JSONValue] = ["force": .bool(force)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/detect-engines", body: .object(body))
+        return (json["engines"]?.array ?? []).compactMap(WorkbenchEngineInfo.init(json:))
+    }
+
+    public func browseWorkbenchDirectory(path: String? = nil, machineId: String? = nil) async throws -> WorkbenchBrowseResult {
+        var queryItems: [String] = []
+        if let machineId, !machineId.isEmpty { queryItems.append("machineId=\(urlEscaped(machineId))") }
+        if let path, !path.isEmpty { queryItems.append("path=\(urlEscaped(path))") }
+        let qs = queryItems.isEmpty ? "" : "?\(queryItems.joined(separator: "&"))"
+        let json = try await getJSON("/local/plugins/coding-workbench/browse\(qs)")
+        return WorkbenchBrowseResult(json: json)
+    }
+
+    public func addWorkbenchProject(dirPath: String, machineId: String? = nil) async throws -> WorkbenchProject? {
+        var body: [String: JSONValue] = ["dirPath": .string(dirPath)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/projects", body: .object(body))
+        return json["project"].flatMap(WorkbenchProject.init(json:))
+    }
+
+    public func removeWorkbenchProject(projectId: String, machineId: String? = nil) async throws {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/projects/\(urlEscaped(projectId))\(qs)", body: nil)
+    }
+
+    public func createWorkbenchThread(
+        projectId: String,
+        title: String? = nil,
+        engine: String = "codex",
+        model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String = "acceptEdits",
+        useWorktree: Bool = false,
+        machineId: String? = nil
+    ) async throws -> WorkbenchThread? {
+        var body: [String: JSONValue] = [
+            "projectId": .string(projectId),
+            "engine": .string(engine),
+            "permissionMode": .string(permissionMode),
+            "useWorktree": .bool(useWorktree),
+        ]
+        if let title, !title.isEmpty { body["title"] = .string(title) }
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON("POST", path: "/local/plugins/coding-workbench/threads", body: .object(body))
+        return json["thread"].flatMap(WorkbenchThread.init(json:))
+    }
+
+    public func deleteWorkbenchThread(threadId: String, machineId: String? = nil) async throws {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        _ = try await sendJSON("DELETE", path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))\(qs)", body: nil)
+    }
+
+    public func sendWorkbenchTurn(
+        threadId: String,
+        prompt: String,
+        engine: String,
+        model: String? = nil,
+        effort: String? = nil,
+        permissionMode: String,
+        machineId: String? = nil
+    ) async throws {
+        var body: [String: JSONValue] = [
+            "prompt": .string(prompt),
+            "engine": .string(engine),
+            "permissionMode": .string(permissionMode),
+        ]
+        if let model, !model.isEmpty { body["model"] = .string(model) }
+        if let effort, !effort.isEmpty { body["effort"] = .string(effort) }
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/turn",
+            body: .object(body)
+        )
+    }
+
+    public func interruptWorkbenchThread(threadId: String, machineId: String? = nil) async throws {
+        var body: [String: JSONValue] = [:]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/interrupt",
+            body: .object(body)
+        )
+    }
+
+    public func resolveWorkbenchApproval(
+        approvalId: String,
+        decision: String,
+        machineId: String? = nil
+    ) async throws -> Bool {
+        var body: [String: JSONValue] = ["decision": .string(decision)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/approvals/\(urlEscaped(approvalId))",
+            body: .object(body)
+        )
+        return json["resolved"]?.bool ?? false
+    }
+
+    public func getWorkbenchDiff(threadId: String, machineId: String? = nil) async throws -> [WorkbenchDiffFile] {
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let json = try await getJSON("/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/diff\(qs)")
+        return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
+    }
+
+    public func discardWorkbenchFile(threadId: String, filePath: String, machineId: String? = nil) async throws -> [WorkbenchDiffFile] {
+        var body: [String: JSONValue] = ["filePath": .string(filePath)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/discard",
+            body: .object(body)
+        )
+        return (json["diffs"]?.array ?? []).compactMap(WorkbenchDiffFile.init(json:))
+    }
+
+    public func commitWorkbench(threadId: String, message: String, machineId: String? = nil) async throws -> String {
+        var body: [String: JSONValue] = ["message": .string(message)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/commit",
+            body: .object(body)
+        )
+        return json["commit"]?.text ?? ""
+    }
+
+    public func runWorkbenchCommand(threadId: String, command: String, machineId: String? = nil) async throws -> WorkbenchItem? {
+        var body: [String: JSONValue] = ["command": .string(command)]
+        if let machineId, !machineId.isEmpty { body["machineId"] = .string(machineId) }
+        let json = try await sendJSON(
+            "POST",
+            path: "/local/plugins/coding-workbench/threads/\(urlEscaped(threadId))/command",
+            body: .object(body)
+        )
+        return json["item"].flatMap(WorkbenchItem.init(json:))
+    }
+
+    public func streamWorkbenchEvents(machineId: String? = nil) -> AsyncStream<WorkbenchEvent> {
+        let base = self.baseURL
+        let tok = self.token
+        let qs = (machineId?.isEmpty == false) ? "?machineId=\(urlEscaped(machineId!))" : ""
+        let pathWithQuery = "/local/plugins/coding-workbench/events\(qs)"
+        return AsyncStream { continuation in
+            let task = Task {
+                guard let base else {
+                    continuation.finish()
+                    return
+                }
+                guard let url = URL(string: "\(base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")))\(pathWithQuery)") else {
+                    continuation.finish()
+                    return
+                }
+                var req = URLRequest(url: url)
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                if let tok, !tok.isEmpty {
+                    req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+                }
+                req.timeoutInterval = 3600
+                do {
+                    let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                    guard let httpRes = response as? HTTPURLResponse, (200..<300).contains(httpRes.statusCode) else {
+                        continuation.finish()
+                        return
+                    }
+                    var parser = SSELineParser()
+                    for try await line in bytes.lines {
+                        if Task.isCancelled { break }
+                        if let frame = parser.feed(line: line) {
+                            if (frame.event == nil || frame.event == "workbench"),
+                               let data = frame.data.data(using: .utf8),
+                               let json = try? JSONValue.decode(data),
+                               let evJson = json["event"],
+                               let ev = WorkbenchEvent(json: evJson) {
+                                continuation.yield(ev)
+                            }
+                        }
+                    }
+                } catch {
+                    // stream ended or cancelled
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
     }
 
     // MARK: - Webhooks (Round 16)
@@ -2770,11 +3117,12 @@ public actor RokBotHTTPClient {
     public func createVoiceSession(
         agentId: String,
         voiceId: String? = nil,
-        speed: Double? = nil
+        speed: Double? = nil,
+        incomingCallId: String? = nil
     ) async throws -> JSONValue {
         var body: [String: JSONValue] = [
             "agentId": .string(agentId),
-            "audioProcessing": .string("legacy"),
+            "audioProcessing": .string("native-aec-v1"),
         ]
         let cleanVoiceId = voiceId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let validVoiceId = (cleanVoiceId?.isEmpty == false) ? cleanVoiceId : nil
@@ -2785,7 +3133,49 @@ public actor RokBotHTTPClient {
             if let validSpeed { voiceObj["speed"] = .number(validSpeed) }
             body["voice"] = .object(voiceObj)
         }
+        if let incomingCallId, !incomingCallId.isEmpty {
+            body["incomingCallId"] = .string(incomingCallId)
+        }
         return try await sendJSON("POST", path: "/local/voice/session", body: .object(body))
+    }
+
+    public func getActiveIncomingCall() async throws -> IncomingVoiceCall? {
+        let json = try await getJSON("/local/voice/incoming")
+        guard let callObj = json["call"], callObj.object != nil else { return nil }
+        return IncomingVoiceCall(json: callObj)
+    }
+
+    @discardableResult
+    public func respondIncomingCall(callId: String, action: String) async throws -> JSONValue {
+        try await sendJSON(
+            "POST",
+            path: "/local/voice/incoming/\(urlEscaped(callId))/respond",
+            body: .object(["action": .string(action)]),
+            timeout: 15
+        )
+    }
+
+    @discardableResult
+    public func triggerProactiveCall(
+        agentId: String,
+        reason: String? = nil,
+        openingLine: String? = nil,
+        urgent: Bool = false,
+        test: Bool = false
+    ) async throws -> JSONValue {
+        var body: [String: JSONValue] = ["test": .bool(test), "urgent": .bool(urgent)]
+        if let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["reason"] = .string(reason.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let openingLine, !openingLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["openingLine"] = .string(openingLine.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return try await sendJSON(
+            "POST",
+            path: "/local/agents/\(urlEscaped(agentId))/proactive-call",
+            body: .object(body),
+            timeout: 20
+        )
     }
 
     public func getVoiceOptions() async throws -> JSONValue { try await getJSON("/local/voice/options") }
@@ -2842,6 +3232,18 @@ public actor RokBotHTTPClient {
         }
         let json = try await sendJSON("POST", path: "/local/voice/replay", body: .object(body), timeout: 60)
         return VoiceReplayResponse(json: json)
+    }
+
+    public func retryVoiceMemo(agentId: String, entryId: String) async throws {
+        _ = try await sendJSON(
+            "POST",
+            path: "/local/voice/memo/retry",
+            body: .object([
+                "agentId": .string(agentId),
+                "entryId": .string(entryId),
+            ]),
+            timeout: 30
+        )
     }
 
     public func recordVoiceCall(
@@ -2998,6 +3400,199 @@ public actor RokBotHTTPClient {
         }
         guard let baseURL else { return nil }
         return URL(string: pathOrUrl, relativeTo: baseURL)?.absoluteURL
+    }
+
+    // MARK: - Memory v2 (/local/memory*)
+
+    public func getUserMemory() async throws -> BotMemoryDocument {
+        let json = try await getJSON("/local/memory")
+        return BotMemoryDocument(json: json)
+    }
+
+    public func putUserMemory(content: String) async throws -> BotMemoryDocument {
+        let json = try await sendJSON("PUT", path: "/local/memory", body: .object(["content": .string(content)]))
+        return BotMemoryDocument(json: json)
+    }
+
+    public func createMemoryItem(
+        scope: String = "agent",
+        agentId: String? = nil,
+        category: String = "fact",
+        content: String,
+        pinned: Bool = false
+    ) async throws -> BotMemoryItem {
+        var body: [String: JSONValue] = [
+            "scope": .string(scope),
+            "category": .string(category),
+            "content": .string(content),
+            "pinned": .bool(pinned),
+        ]
+        if scope == "agent", let agentId, !agentId.isEmpty {
+            body["agentId"] = .string(agentId)
+        }
+        let resp = try await sendJSON("POST", path: "/local/memory/items", body: .object(body))
+        guard let item = BotMemoryItem(json: resp["item"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid memory item response")
+        }
+        return item
+    }
+
+    public func updateMemoryItem(
+        id: String,
+        category: String? = nil,
+        status: String? = nil,
+        content: String? = nil,
+        pinned: Bool? = nil
+    ) async throws -> BotMemoryItem {
+        var body: [String: JSONValue] = [:]
+        if let category { body["category"] = .string(category) }
+        if let status { body["status"] = .string(status) }
+        if let content { body["content"] = .string(content) }
+        if let pinned { body["pinned"] = .bool(pinned) }
+        let resp = try await sendJSON("PATCH", path: "/local/memory/items/\(urlEscaped(id))", body: .object(body))
+        guard let item = BotMemoryItem(json: resp["item"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid memory item response")
+        }
+        return item
+    }
+
+    public func deleteMemoryItem(id: String) async throws {
+        _ = try await sendJSON("DELETE", path: "/local/memory/items/\(urlEscaped(id))", body: nil)
+    }
+
+    public func extractAgentMemoryNow(agentId: String) async throws -> MemoryExtractResult {
+        let resp = try await sendJSON("POST", path: "/local/agents/\(urlEscaped(agentId))/memory/extract", body: .object([:]))
+        return MemoryExtractResult(json: resp)
+    }
+
+    public func setAgentMemoryLearnEnabled(agentId: String, learnEnabled: Bool) async throws -> Bool {
+        let resp = try await sendJSON(
+            "PATCH",
+            path: "/local/agents/\(urlEscaped(agentId))/memory/settings",
+            body: .object(["learnEnabled": .bool(learnEnabled)])
+        )
+        return resp["learnEnabled"]?.bool ?? learnEnabled
+    }
+
+    public func runMemoryDream(agentId: String? = nil) async throws -> MemoryDreamResult {
+        var body: [String: JSONValue] = ["force": .bool(true)]
+        if let agentId, !agentId.isEmpty {
+            body["agentId"] = .string(agentId)
+        }
+        let resp = try await sendJSON("POST", path: "/local/memory/dream", body: .object(body))
+        return MemoryDreamResult(json: resp)
+    }
+
+    // MARK: - Vault Secrets (/local/secrets)
+
+    public func listVaultSecrets(scope: VaultSecretScope? = nil, agentId: String? = nil) async throws -> [VaultSecretItem] {
+        var params: [String] = []
+        if let scope {
+            params.append("scope=\(urlQueryValueEscaped(scope.rawValue))")
+        }
+        if let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                params.append("agentId=\(urlQueryValueEscaped(trimmed))")
+            }
+        }
+        let q = params.isEmpty ? "" : "?\(params.joined(separator: "&"))"
+        let resp = try await getJSON("/local/secrets\(q)")
+        return (resp["secrets"]?.array ?? []).compactMap(VaultSecretItem.init(json:))
+    }
+
+    public func createVaultSecret(
+        name: String,
+        value: String,
+        scope: VaultSecretScope = .global,
+        agentId: String? = nil,
+        envVarName: String? = nil,
+        description: String = ""
+    ) async throws -> VaultSecretItem {
+        var body: [String: JSONValue] = [
+            "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "value": .string(value),
+            "scope": .string(scope.rawValue),
+        ]
+        if scope == .agent, let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["agentId"] = .string(trimmed)
+            }
+        }
+        if let envVarName {
+            let trimmed = envVarName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["envVarName"] = .string(trimmed)
+            }
+        }
+        let trimmedDesc = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDesc.isEmpty {
+            body["description"] = .string(trimmedDesc)
+        }
+        let resp = try await sendJSON("POST", path: "/local/secrets", body: .object(body))
+        guard let item = VaultSecretItem(json: resp["secret"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid vault secret response")
+        }
+        return item
+    }
+
+    public func updateVaultSecret(
+        id: String,
+        name: String? = nil,
+        value: String? = nil,
+        scope: VaultSecretScope? = nil,
+        agentId: String? = nil,
+        clearAgentId: Bool = false,
+        envVarName: String? = nil,
+        clearEnvVarName: Bool = false,
+        description: String? = nil
+    ) async throws -> VaultSecretItem {
+        var body: [String: JSONValue] = [:]
+        if let name {
+            body["name"] = .string(name.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        if let value, !value.isEmpty {
+            body["value"] = .string(value)
+        }
+        if let scope {
+            body["scope"] = .string(scope.rawValue)
+            if scope == .global {
+                body["agentId"] = .null
+            }
+        }
+        if clearAgentId {
+            body["agentId"] = .null
+        } else if let agentId {
+            let trimmed = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                body["agentId"] = .string(trimmed)
+            }
+        }
+        if clearEnvVarName {
+            body["envVarName"] = .null
+        } else if let envVarName {
+            let trimmed = envVarName.trimmingCharacters(in: .whitespacesAndNewlines)
+            body["envVarName"] = trimmed.isEmpty ? .null : .string(trimmed)
+        }
+        if let description {
+            body["description"] = .string(description)
+        }
+        let resp = try await sendJSON("PATCH", path: "/local/secrets/\(urlEscaped(id))", body: .object(body))
+        guard let item = VaultSecretItem(json: resp["secret"] ?? resp) else {
+            throw RokBotError.invalidResponse("Invalid vault secret response")
+        }
+        return item
+    }
+
+    public func revealVaultSecret(id: String) async throws -> VaultSecretRevealResult {
+        let resp = try await sendJSON("POST", path: "/local/secrets/\(urlEscaped(id))/reveal", body: .object([:]))
+        let secret = resp["secret"].flatMap(VaultSecretItem.init(json:))
+        return VaultSecretRevealResult(secret: secret, value: resp["value"]?.string ?? "")
+    }
+
+    public func deleteVaultSecret(id: String) async throws {
+        _ = try await sendJSON("DELETE", path: "/local/secrets/\(urlEscaped(id))", body: nil)
     }
 
     // MARK: - Helpers

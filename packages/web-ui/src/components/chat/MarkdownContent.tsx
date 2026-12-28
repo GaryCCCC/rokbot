@@ -24,6 +24,12 @@ import {
 import { parseRokBotInAppUri, type AgentSummary } from '@rokbot/protocol';
 import { bi } from '@/lib/i18n';
 import {
+  clearLinkFaviconCacheForTesting,
+  getSafeOrigin,
+  seedOriginFavicon,
+  useVerifiedFavicon,
+} from '@/lib/link-favicon';
+import {
   appendThumbnailWidthParam,
   computeConstrainedImageBox,
   getCachedMediaDims,
@@ -493,7 +499,44 @@ const WORD_SEGMENTER: WordSegmenterLike | null = (() => {
   return null;
 })();
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
+interface MdastNodeLike {
+  type: string;
+  value?: unknown;
+  children?: MdastNodeLike[];
+}
+
+const BR_ONLY_HTML_RE = /^(?:<br\s*\/?>\s*)+$/i;
+const BR_TAG_GLOBAL_RE = /<br\s*\/?>/gi;
+
+/**
+ * Converts safe bare `<br>` / `<br/>` / `<br />` HTML nodes in mdast into standard
+ * `break` nodes without enabling `rehype-raw`, keeping arbitrary raw HTML escaped
+ * and leaving code spans, fenced code blocks, and `<br>` tags with attributes untouched.
+ */
+function remarkHtmlBr() {
+  return (tree: MdastNodeLike) => {
+    const visit = (node: MdastNodeLike) => {
+      if (!Array.isArray(node.children)) return;
+      for (let i = 0; i < node.children.length; i += 1) {
+        const child = node.children[i];
+        if (child && child.type === 'html' && typeof child.value === 'string') {
+          const trimmed = child.value.trim();
+          if (BR_ONLY_HTML_RE.test(trimmed)) {
+            const count = trimmed.match(BR_TAG_GLOBAL_RE)?.length ?? 1;
+            const breaks: MdastNodeLike[] = Array.from({ length: count }, () => ({ type: 'break' }));
+            node.children.splice(i, 1, ...breaks);
+            i += breaks.length - 1;
+            continue;
+          }
+        }
+        if (child) visit(child);
+      }
+    };
+    visit(tree);
+  };
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkHtmlBr];
 const REHYPE_PLUGINS = [[rehypeKatex, { strict: false, throwOnError: false }]] as const;
 const EMPTY_AGENTS_MD: AgentSummary[] = [];
 
@@ -1074,9 +1117,11 @@ function mapAnchorToSettingsSection(anchor?: string): SettingsAnchor {
   }
   if (a.includes('cua') || a.includes('computer-control') || a.includes('native-cua')) return 'computer-control';
   if (a.includes('computer') || a.includes('remote-desktop') || a.includes('local-execution')) return 'computers';
-  if (a.includes('connector') || a.includes('connected-apps') || a.includes('plugin')) return 'connectors';
+  if (a.includes('plugin')) return 'plugins';
+  if (a.includes('connector') || a.includes('connected-app') || a.includes('mcp')) return 'connectors';
   if (a.includes('review') || a.includes('permission')) return 'autoreview';
   if (a.includes('vault') || a.includes('secret')) return 'vault';
+  if (a.includes('memory')) return 'memory';
   if (a.includes('notification') || a.includes('sound')) return 'notifications';
   if (a.includes('timezone')) return 'account';
   if (
@@ -1603,24 +1648,33 @@ type LinkPreviewData = {
 
 const hoverLinkPreviewCache = new Map<string, LinkPreviewData | null>();
 const hoverLinkPreviewInflight = new Map<string, Promise<LinkPreviewData | null>>();
-const originFaviconCache = new Map<string, string>();
+const originAutoPreviewAttempted = new Map<string, number>();
+const ORIGIN_AUTO_PREVIEW_TTL_MS = 10 * 60_000;
 let hoverActiveFetches = 0;
 const hoverFetchQueue: Array<() => void> = [];
 const MAX_HOVER_CONCURRENCY = 4;
 
-function getSafeOrigin(rawUrl: string): string {
-  try {
-    const u = new URL(rawUrl);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    return u.origin;
-  } catch {
-    return '';
-  }
+function hasAttemptedOriginAutoPreview(origin: string): boolean {
+  const expiresAt = originAutoPreviewAttempted.get(origin);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > Date.now()) return true;
+  originAutoPreviewAttempted.delete(origin);
+  return false;
 }
 
-function getDirectFaviconUrl(rawUrl: string): string {
-  const origin = getSafeOrigin(rawUrl);
-  return origin ? `${origin}/favicon.ico` : '';
+function markOriginAutoPreviewAttempted(origin: string): void {
+  if (originAutoPreviewAttempted.size >= 500) {
+    const oldest = originAutoPreviewAttempted.keys().next().value;
+    if (oldest !== undefined) originAutoPreviewAttempted.delete(oldest);
+  }
+  originAutoPreviewAttempted.set(origin, Date.now() + ORIGIN_AUTO_PREVIEW_TTL_MS);
+}
+
+export function clearHoverLinkPreviewCacheForTesting(): void {
+  hoverLinkPreviewCache.clear();
+  hoverLinkPreviewInflight.clear();
+  originAutoPreviewAttempted.clear();
+  clearLinkFaviconCacheForTesting();
 }
 
 function isDirectImageUrl(rawUrl: string): boolean {
@@ -1724,7 +1778,7 @@ function fetchHoverLinkPreview(url: string): Promise<LinkPreviewData | null> {
         hoverLinkPreviewCache.set(url, useful);
         if (useful?.faviconDataUrl) {
           const origin = getSafeOrigin(url);
-          if (origin) originFaviconCache.set(origin, useful.faviconDataUrl);
+          if (origin) seedOriginFavicon(origin, useful.faviconDataUrl);
         }
         return useful;
       })
@@ -1745,16 +1799,15 @@ const WebLinkWithHoverCard: React.FC<{
   rawLabel: string;
   children: React.ReactNode;
   isHttpUrl: boolean;
+  streaming?: boolean;
   menuHandlers: ReturnType<() => Record<string, unknown>>;
-}> = ({ href, rawLabel, children, isHttpUrl, menuHandlers }) => {
+}> = ({ href, rawLabel, children, isHttpUrl, streaming = false, menuHandlers }) => {
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const cardRef = useRef<HTMLAnchorElement>(null);
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [previewFaviconBroken, setPreviewFaviconBroken] = useState(false);
-  const [fallbackFaviconBroken, setFallbackFaviconBroken] = useState(false);
   const [heroBroken, setHeroBroken] = useState(false);
   const [preview, setPreview] = useState<LinkPreviewData | null>(() => hoverLinkPreviewCache.get(href) ?? null);
   const [coords, setCoords] = useState<{ left: number; top: number; above: boolean }>({
@@ -1774,11 +1827,11 @@ const WebLinkWithHoverCard: React.FC<{
   const rawHeroImage = preview?.imageDataUrl || preview?.imageUrl || directMediaImage || '';
   const heroImage = !heroBroken ? rawHeroImage : '';
   const origin = safeCanPreview ? getSafeOrigin(href) : '';
-  const cachedOriginFavicon = origin ? originFaviconCache.get(origin) ?? '' : '';
-  const directFavicon = safeCanPreview ? getDirectFaviconUrl(href) : '';
-  const previewFavicon = !previewFaviconBroken ? (preview?.faviconDataUrl || cachedOriginFavicon) : '';
-  const siteIcon = previewFavicon || (!fallbackFaviconBroken ? directFavicon : '');
-  const isUsingFallbackIcon = !previewFavicon && Boolean(siteIcon);
+  const { src: siteIcon, reportError: handleFaviconError } = useVerifiedFavicon(
+    origin,
+    preview?.faviconDataUrl,
+    { enabled: safeCanPreview, probe: safeCanPreview && !streaming },
+  );
 
   const clearTimers = () => {
     if (openTimerRef.current !== null) {
@@ -1795,15 +1848,23 @@ const WebLinkWithHoverCard: React.FC<{
 
   // Automatically fetch link preview & favicon on mount so inline favicons appear immediately without hovering.
   useEffect(() => {
-    setPreviewFaviconBroken(false);
-    setFallbackFaviconBroken(false);
     setHeroBroken(false);
-    if (!safeCanPreview) return;
+    if (!safeCanPreview) {
+      setPreview(null);
+      return;
+    }
     if (hoverLinkPreviewCache.has(href)) {
-      setPreview(hoverLinkPreviewCache.get(href) ?? null);
+      const cached = hoverLinkPreviewCache.get(href) ?? null;
+      setPreview(cached);
+      if (cached?.faviconDataUrl && origin) {
+        seedOriginFavicon(origin, cached.faviconDataUrl);
+      }
       return;
     }
     setPreview(null);
+    if (streaming) return;
+    if (origin && hasAttemptedOriginAutoPreview(origin)) return;
+    if (origin) markOriginAutoPreviewAttempted(origin);
     let cancelled = false;
     setLoading(true);
     void fetchHoverLinkPreview(href)
@@ -1816,7 +1877,7 @@ const WebLinkWithHoverCard: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [href, safeCanPreview]);
+  }, [href, safeCanPreview, origin, streaming]);
 
   const recalcPosition = useCallback(() => {
     const rect = anchorRef.current?.getBoundingClientRect();
@@ -1865,14 +1926,6 @@ const WebLinkWithHoverCard: React.FC<{
   const handleLeave = () => {
     clearTimers();
     closeTimerRef.current = window.setTimeout(() => setOpen(false), 180);
-  };
-
-  const handleFaviconError = () => {
-    if (isUsingFallbackIcon) {
-      setFallbackFaviconBroken(true);
-    } else {
-      setPreviewFaviconBroken(true);
-    }
   };
 
   const displayHost = (() => {
@@ -2087,12 +2140,94 @@ const MdInput: React.FC<React.InputHTMLAttributes<HTMLInputElement>> = ({
 const MdTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
   <MarkdownTableCard>{children}</MarkdownTableCard>
 );
+export function formatFriendlyPluginLinkLabel(
+  rule: ActivePluginDeepLinkRule,
+  rawUrl: string,
+  lang: string,
+): string {
+  const isZh = lang === 'zh' || lang.startsWith('zh');
+  const titleObj = rule.title;
+  const fromRule = titleObj
+    ? (isZh ? titleObj.zh || titleObj.en : titleObj.en || titleObj.zh)
+    : '';
+  const base =
+    fromRule?.trim() ||
+    (rule.pluginId === 'agy-remote'
+      ? isZh ? '反重力远程' : 'Antigravity Remote'
+      : rule.pluginId === 'coding-workbench'
+        ? isZh ? '编码工作台' : 'Coding Workbench'
+        : rule.pluginId);
+  const convMatch = /\/c\/([A-Za-z0-9_-]{6,})/.exec(rawUrl);
+  return convMatch?.[1] ? `${base} · ${convMatch[1].slice(0, 8)}` : base;
+}
+
+const BARE_PLUGIN_PATH_RE =
+  /(^|[\s(:;，。；：、（）「」『』【】"'])(\/(?:plugins|plugin-ui)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?|\/local\/plugins\/[A-Za-z0-9._-]+\/ui(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]*[A-Za-z0-9/_~-])?)/g;
+
+/**
+ * Rewrites bare relative plugin routes (outside fenced code blocks, inline code, and markdown links)
+ * into friendly markdown links when matched against currently active plugin rules.
+ */
+export function linkifyBarePluginPaths(
+  markdown: string,
+  rules: ActivePluginDeepLinkRule[],
+  lang: string,
+): string {
+  if (!markdown || rules.length === 0) return markdown;
+  if (
+    !markdown.includes('/plugins/') &&
+    !markdown.includes('/plugin-ui/') &&
+    !markdown.includes('/local/plugins/')
+  ) {
+    return markdown;
+  }
+  const lines = markdown.split('\n');
+  let inFence = false;
+  let fenceMarker = '';
+  const out = lines.map((line) => {
+    const trimmed = line.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = '';
+      }
+      return line;
+    }
+    if (inFence) return line;
+    // Split by inline code spans so we don't mutate code blocks (MdCode handles backtick plugin paths directly)
+    const parts = line.split(/(`[^`]*`)/g);
+    return parts
+      .map((part, idx) => {
+        if (idx % 2 === 1) return part; // inline code
+        return part.replace(BARE_PLUGIN_PATH_RE, (full, prefix: string, rawPath: string, offset: number) => {
+          // Skip markdown link destination `](`
+          if (prefix === '(' && offset > 0 && part[offset - 1] === ']') return full;
+          const clean = rawPath.replace(/[.,;:)。，；：）]+$/, '');
+          const trailing = rawPath.slice(clean.length);
+          const matched = matchActivePluginDeepLink(clean, rules);
+          if (!matched) return full;
+          const label = formatFriendlyPluginLinkLabel(matched.rule, clean, lang);
+          return `${prefix}[${label}](${clean})${trailing}`;
+        });
+      })
+      .join('');
+  });
+  return out.join('\n');
+}
+
 const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
   className,
   children,
   ...props
 }) => {
-  const { streaming, onReplyCode } = useContext(MarkdownRenderContext);
+  const { streaming, onReplyCode, activePluginRules, buildLinkMenuHandlers } =
+    useContext(MarkdownRenderContext);
+  const lang = useSessionStore((s) => s.lang);
   const match = /language-([\w+#.:-]+)/.exec(className || '');
   const text = String(children).replace(/\n$/, '');
   const rawLang = match?.[1] ?? '';
@@ -2109,6 +2244,28 @@ const MdCode: React.FC<React.HTMLAttributes<HTMLElement>> = ({
         onReplyCode={onReplyCode}
       />
     );
+  }
+  const trimmedCode = text.trim();
+  if (isPluginScopedLink(trimmedCode) && activePluginRules.length > 0) {
+    const matchedPlugin = matchActivePluginDeepLink(trimmedCode, activePluginRules);
+    if (matchedPlugin) {
+      const label = formatFriendlyPluginLinkLabel(matchedPlugin.rule, trimmedCode, lang);
+      return (
+        <a
+          href={trimmedCode}
+          data-testid="inapp-deep-link"
+          data-plugin-id={matchedPlugin.rule.pluginId}
+          onClick={(e) => {
+            e.preventDefault();
+            openPluginDeepLink(matchedPlugin.parsed, matchedPlugin.rule);
+          }}
+          {...buildLinkMenuHandlers(trimmedCode, label, 'inapp')}
+          className="underline decoration-current/45 underline-offset-[3px] hover:decoration-current active:opacity-60 cursor-pointer"
+        >
+          {label}
+        </a>
+      );
+    }
   }
   return (
     <code className={className} {...props}>
@@ -2201,7 +2358,8 @@ const MdImg: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({ src, alt }
   return <MdImgInner src={rawSrc} alt={alt || 'Image'} />;
 };
 const MdA: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({ href, children }) => {
-  const { agents, activePluginRules, hq, buildLinkMenuHandlers } = useContext(MarkdownRenderContext);
+  const { agents, activePluginRules, hq, streaming, buildLinkMenuHandlers } =
+    useContext(MarkdownRenderContext);
   const trimmed = typeof href === 'string' ? href.trim() : '';
   if (!trimmed) {
     return (
@@ -2342,6 +2500,7 @@ const MdA: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({ href, ch
       href={trimmed}
       rawLabel={linkLabel}
       isHttpUrl={isHttpUrl}
+      streaming={streaming}
       menuHandlers={buildLinkMenuHandlers(trimmed, linkLabel, 'web')}
     >
       {hq ? transformInlineNode(children, [], hq) : children}
@@ -2402,6 +2561,80 @@ const MarkdownBlockRenderer: React.FC<{
 });
 MarkdownBlockRenderer.displayName = 'MarkdownBlockRenderer';
 
+/**
+ * Escapes CommonMark link-reference-definition-shaped lines whose "destination" is not a
+ * URL/path/anchor/angle-bracket (e.g. `[Voice note]: [轻快]第二条来了，…` or `[标签]: 中文正文`),
+ * as long as the label is not referenced elsewhere as a reference link (`][label]` / `[label][]`).
+ * Leaves fenced code blocks untouched.
+ */
+export function escapeNonUrlLinkReferenceDefinitions(markdown: string): string {
+  if (!markdown || !markdown.includes(']:')) return markdown;
+  const lines = markdown.split('\n');
+  const urlLikeDestRe = /^(?:<[^>]+>|[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:|\/|\.\.?\/|#)/i;
+  const refDefRe = /^( {0,3})\[([^\]\n]+)\]:([ \t]+)(\S.*)$/;
+
+  const candidateLabels = new Set<string>();
+  let inFence = false;
+  let fenceMarker = '';
+  let fenceLen = 0;
+  const updateFence = (trimmed: string): boolean => {
+    if (!inFence) {
+      const openFence = /^(```+|~~~+)/.exec(trimmed);
+      if (openFence) {
+        const marker = openFence[1]![0]!;
+        const info = trimmed.slice(openFence[1]!.length);
+        if (marker !== '`' || !info.includes('`')) {
+          inFence = true;
+          fenceMarker = marker;
+          fenceLen = openFence[1]!.length;
+          return true;
+        }
+      }
+      return false;
+    }
+    const closeRe = fenceMarker === '`' ? /^(`+)\s*$/ : /^(~+)\s*$/;
+    const closeMatch = closeRe.exec(trimmed);
+    if (closeMatch && closeMatch[1]!.length >= fenceLen) {
+      inFence = false;
+      fenceMarker = '';
+      fenceLen = 0;
+    }
+    return true;
+  };
+
+  for (const line of lines) {
+    if (updateFence(line.trim())) continue;
+    const m = refDefRe.exec(line);
+    if (!m) continue;
+    const dest = m[4]!.trimStart();
+    const firstToken = dest.split(/\s+/)[0] ?? '';
+    if (!urlLikeDestRe.test(firstToken)) {
+      candidateLabels.add(m[2]!.trim().toLowerCase());
+    }
+  }
+  if (candidateLabels.size === 0) return markdown;
+
+  const lowerFull = markdown.toLowerCase();
+  const isLabelReferenced = (labelLower: string): boolean =>
+    lowerFull.includes(`][${labelLower}]`) || lowerFull.includes(`[${labelLower}][]`);
+
+  inFence = false;
+  fenceMarker = '';
+  fenceLen = 0;
+  return lines
+    .map((line) => {
+      if (updateFence(line.trim())) return line;
+      const m = refDefRe.exec(line);
+      if (!m) return line;
+      const dest = m[4]!.trimStart();
+      const firstToken = dest.split(/\s+/)[0] ?? '';
+      if (urlLikeDestRe.test(firstToken)) return line;
+      if (isLabelReferenced(m[2]!.trim().toLowerCase())) return line;
+      return `${m[1]}\\[${m[2]}\\]:${m[3]}${m[4]}`;
+    })
+    .join('\n');
+}
+
 const MarkdownContentInner: React.FC<{
   content: string;
   streaming?: boolean;
@@ -2438,10 +2671,13 @@ const MarkdownContentInner: React.FC<{
     () => extractThinkingBlocks(content, streaming),
     [content, streaming],
   );
-  const normalized = useMemo(
-    () => normalizeStreamingMarkdown(body, streaming),
-    [body, streaming],
-  );
+  const lang = useSessionStore((s) => s.lang);
+  const normalized = useMemo(() => {
+    const base = escapeNonUrlLinkReferenceDefinitions(normalizeStreamingMarkdown(body, streaming));
+    return hasPluginScopedLink && activePluginRules.length > 0
+      ? linkifyBarePluginPaths(base, activePluginRules, lang)
+      : base;
+  }, [body, streaming, hasPluginScopedLink, activePluginRules, lang]);
   const splitBlocks = useMemo(
     () => (streaming && normalized ? splitStreamingMarkdownBlocks(normalized) : null),
     [streaming, normalized],

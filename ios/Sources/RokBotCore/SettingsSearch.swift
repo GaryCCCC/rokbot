@@ -6,6 +6,7 @@ public enum SettingsSearchDestination: String, Sendable, Hashable, Codable {
     case appearance
     case language
     case avatarStyle
+    case widgetStyle
     case haptics
     case suggestions
     case proactive
@@ -14,9 +15,11 @@ public enum SettingsSearchDestination: String, Sendable, Hashable, Codable {
     case models
     case usage
     case autoReview
+    case vault
     case plugins
     case connectors
     case computers
+    case memory
     case migrate
     case library
     case context
@@ -184,6 +187,19 @@ public enum SettingsSearchCatalog {
             destination: .avatarStyle
         ),
         SettingsSearchItem(
+            id: "appearance.widgetStyle",
+            titleZh: "桌面小卡片样式",
+            titleEn: "Home Screen Widgets",
+            subtitleZh: "自定义小卡片配色、密度、实时预览并添加到主屏",
+            subtitleEn: "Customize widget style, preview layouts, and add to Home Screen",
+            sectionZh: secPrefZh,
+            sectionEn: secPrefEn,
+            keywords: ["widget", "widgets", "home screen", "xiaokapian", "xkp", "zhuomian", "kapian", "小卡片", "小组件", "桌面", "主屏", "样式", "预览"],
+            sfSymbol: "square.grid.2x2",
+            anchor: "widget-style",
+            destination: .widgetStyle
+        ),
+        SettingsSearchItem(
             id: "appearance.haptics",
             titleZh: "触感反馈",
             titleEn: "Haptics",
@@ -214,11 +230,11 @@ public enum SettingsSearchCatalog {
             id: "proactive",
             titleZh: "主动互动",
             titleEn: "Proactive",
-            subtitleZh: "主动总结进展、免打扰时段与频率上限",
-            subtitleEn: "Proactive check-ins, quiet hours, and daily limits",
+            subtitleZh: "主动总结进展、免打扰时段、主动打电话与频率上限",
+            subtitleEn: "Proactive check-ins, proactive calls, quiet hours, and daily limits",
             sectionZh: secPrefZh,
             sectionEn: secPrefEn,
-            keywords: ["proactive", "quiet hours", "qh", "dnd", "zhudong", "hudong", "miandarao", "zdhd", "mdr"],
+            keywords: ["proactive", "quiet hours", "qh", "dnd", "zhudong", "hudong", "miandarao", "zdhd", "mdr", "call", "phone", "incoming call", "dianhua", "打电话", "来电"],
             sfSymbol: "bolt.fill",
             anchor: "proactive-interaction",
             destination: .proactive,
@@ -297,6 +313,21 @@ public enum SettingsSearchCatalog {
             adminOnly: true,
             isSection: true
         ),
+        SettingsSearchItem(
+            id: "vault",
+            titleZh: "密钥保险库",
+            titleEn: "Vault Secrets",
+            subtitleZh: "新增、编辑、查看与删除加密环境变量及密钥",
+            subtitleEn: "Create, edit, reveal, and delete encrypted env vars & secrets",
+            sectionZh: secModelZh,
+            sectionEn: secModelEn,
+            keywords: ["vault", "secrets", "secret", "env", "miyao", "baoxianku", "my", "bxk", "api key", "token", "edit", "bianji", "xiugai"],
+            sfSymbol: "key.fill",
+            anchor: "vault",
+            destination: .vault,
+            adminOnly: false,
+            isSection: true
+        ),
 
         // Extensions
         SettingsSearchItem(
@@ -345,6 +376,20 @@ public enum SettingsSearchCatalog {
         ),
 
         // System & Data
+        SettingsSearchItem(
+            id: "memory",
+            titleZh: "长期记忆",
+            titleEn: "Long-Term Memory",
+            subtitleZh: "管理跨 Bot 共享的用户画像、自动提炼条目与归档",
+            subtitleEn: "Manage shared user memory, auto-extracted items & archive",
+            sectionZh: secSysZh,
+            sectionEn: secSysEn,
+            keywords: ["memory", "jiyi", "jy", "dream", "extract", "记忆", "自动提炼", "归档"],
+            sfSymbol: "brain.head.profile",
+            anchor: "memory",
+            destination: .memory,
+            isSection: true
+        ),
         SettingsSearchItem(
             id: "migrate",
             titleZh: "数据与迁移",

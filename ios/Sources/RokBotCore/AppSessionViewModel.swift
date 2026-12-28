@@ -173,6 +173,7 @@ public enum RokBotDeepLink: Sendable, Equatable {
     case connect(RokBotConnectUriParams)
     case agent(id: String)
     case agentVoice(id: String)
+    case incomingCall(agentId: String, callId: String, autoAccept: Bool)
     case plugin(pluginId: String, conversationId: String?, machineId: String?, tabId: String?)
     case settings(anchor: String, agentId: String?)
     case connectors
@@ -259,6 +260,31 @@ public enum RokBotDeepLink: Sendable, Equatable {
         if let connect = parseConnectUri(url) {
             return .connect(connect)
         }
+        // Support relative plugin UI routes (e.g. /plugins/agy-remote/c/<id>, /plugin-ui/<id>, /local/plugins/<id>/ui)
+        if url.scheme == nil {
+            let path = url.path
+            let rawSegs = path.split(separator: "/").map(String.init)
+            var pluginId: String? = nil
+            var subSegs: [String] = []
+            if rawSegs.count >= 2 && (rawSegs[0] == "plugins" || rawSegs[0] == "plugin-ui") {
+                pluginId = rawSegs[1]
+                subSegs = Array(rawSegs.dropFirst(2))
+            } else if rawSegs.count >= 4 && rawSegs[0] == "local" && rawSegs[1] == "plugins" && rawSegs[3] == "ui" {
+                pluginId = rawSegs[2]
+                subSegs = Array(rawSegs.dropFirst(4))
+            }
+            if let pid = pluginId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+                let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+                var convId = q?.first(where: { $0.name == "c" || $0.name == "conversationId" })?.value
+                if convId == nil, let cIdx = subSegs.firstIndex(of: "c"), cIdx + 1 < subSegs.count {
+                    convId = subSegs[cIdx + 1]
+                }
+                let machineId = q?.first(where: { $0.name == "machine" })?.value
+                let tabId = q?.first(where: { $0.name == "tab" })?.value
+                return .plugin(pluginId: pid, conversationId: convId, machineId: machineId, tabId: tabId)
+            }
+            return nil
+        }
         guard let scheme = url.scheme?.lowercased(),
               scheme == "rokbot-local" || scheme == "rokbot" else {
             return nil
@@ -292,15 +318,29 @@ public enum RokBotDeepLink: Sendable, Equatable {
         }
         if host == "agent", let id = comps.first, !id.isEmpty {
             let voiceVal = q?.first(where: { $0.name.lowercased() == "voice" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let incomingCallId = q?.first(where: { $0.name.lowercased() == "incomingcallid" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let callAction = q?.first(where: { $0.name.lowercased() == "callaction" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let incomingCallId, !incomingCallId.isEmpty {
+                let autoAccept = callAction == "accept" || voiceVal == "1" || voiceVal == "true" || voiceVal == "yes"
+                return .incomingCall(agentId: id, callId: incomingCallId, autoAccept: autoAccept)
+            }
             if voiceVal == "1" || voiceVal == "true" || voiceVal == "yes" {
                 return .agentVoice(id: id)
             }
             return .agent(id: id)
         }
-        if host == "settings" || comps.last?.lowercased() == "settings" {
-            let rawAnchor = comps.last?.lowercased() == "settings"
-                ? (q?.first(where: { $0.name == "id" })?.value ?? "")
-                : (comps.first ?? "")
+        if host == "settings" || comps.contains(where: { $0.lowercased() == "settings" }) {
+            let settingsIdx = comps.firstIndex(where: { $0.lowercased() == "settings" })
+            let afterSettings: String? = settingsIdx.flatMap { idx in
+                let nextIdx = comps.index(after: idx)
+                return nextIdx < comps.endIndex ? comps[nextIdx] : nil
+            }
+            let rawAnchor: String
+            if host == "settings" {
+                rawAnchor = comps.first ?? (q?.first(where: { $0.name == "id" })?.value ?? "")
+            } else {
+                rawAnchor = afterSettings ?? (q?.first(where: { $0.name == "id" })?.value ?? "")
+            }
             let anchor = Self.canonicalSettingsAnchor(rawAnchor)
             let aid = q?.first(where: { $0.name == "agentId" })?.value
             return .settings(anchor: anchor, agentId: aid)
@@ -326,6 +366,8 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return "about"
         case "avatar-style":
             return "avatar-style"
+        case "widget", "widgets", "widget-style":
+            return "widget-style"
         case "computer", "computers", "remote-desktop", "bot-computer", "local-execution", "egress", "cua", "cua-driver", "desktop-control":
             return "computers"
         case "plugins", "coding-agents":
@@ -334,6 +376,10 @@ public enum RokBotDeepLink: Sendable, Equatable {
             return "coding-workbench"
         case "notifications", "push":
             return "notifications"
+        case "vault", "secrets", "vault-secrets":
+            return "vault"
+        case "memory", "shared-memory":
+            return "memory"
         case "context":
             return "context"
         case "connection", "pairing":
@@ -374,6 +420,8 @@ public final class AppSessionViewModel {
     public private(set) var activityInbox: [ActivityInboxItem] = []
     public private(set) var activityInboxRevision: Int = 0
     public private(set) var activeVoiceCallNudge: VoiceCallNudge?
+    public private(set) var activeIncomingCall: IncomingVoiceCall?
+    public private(set) var pendingIncomingCallId: String?
     public private(set) var availableAppUpdate: AppUpdateManifest?
     public var isAppUpdateDismissed: Bool = false
     public private(set) var isCheckingAppUpdate: Bool = false
@@ -394,11 +442,13 @@ public final class AppSessionViewModel {
         L10n.effectiveLocaleCode(for: language)
     }
     public var globalAvatarStyle: BotAvatarStyle = .orb
+    public var widgetStyle: WidgetStyleConfig = WidgetDeckSharedStore.loadStyle()
     public var botColorInChat: Bool = false
     public var streamingReplies: Bool = false
     public var hapticsEnabled: Bool = true
     public private(set) var isForegroundScene: Bool = true
     public var onIncomingNotification: (@MainActor @Sendable (HostNotification) -> Void)?
+    public var onCancelIncomingCallNotification: (@MainActor @Sendable (String) -> Void)?
     /// Injected by the iOS app target to wrap background SQLite WAL writes inside `beginBackgroundTask`.
     public var backgroundTaskRunner: (@MainActor (@escaping @Sendable (@escaping @Sendable () -> Void) -> Void) -> Void)?
     /// Called after Host notification settings are fetched (when `sound` or `playSound` fields are present).
@@ -439,7 +489,35 @@ public final class AppSessionViewModel {
     public var isAboutOnlyPresented: Bool = false
     public var isConnectorsPresented: Bool = false
     public var isPluginsPresented: Bool = false
+    public var isWorkbenchPresented: Bool = false
+    public var activeWorkbenchTabId: String? = nil
+    public var workbenchLaunchParams: WorkbenchLaunchParams? = nil
     public var pendingPluginPanel: PluginPanelLaunchTarget? = nil
+
+    public var normalizedWorkbenchTabs: [PluginRuntimeWorkbenchTab] {
+        pluginRuntime?.normalizedWorkbenchTabs ?? []
+    }
+
+    public func openWorkbench(tabId: String? = nil, params: WorkbenchLaunchParams? = nil) {
+        isSettingsPresented = false
+        isConnectorsPresented = false
+        isPluginsPresented = false
+        let tabs = normalizedWorkbenchTabs
+        if let tabId, tabs.contains(where: { $0.id == tabId }) {
+            activeWorkbenchTabId = tabId
+        } else if let paramsTab = params?.tabId, tabs.contains(where: { $0.id == paramsTab }) {
+            activeWorkbenchTabId = paramsTab
+        } else {
+            activeWorkbenchTabId = tabs.first?.id ?? tabId
+        }
+        workbenchLaunchParams = params
+        isWorkbenchPresented = true
+    }
+
+    public func closeWorkbench() {
+        isWorkbenchPresented = false
+        workbenchLaunchParams = nil
+    }
     public var isAvatarStylePresented: Bool = false
     public var isAddAccountPresented: Bool = false
     public var showOnboarding: Bool = false
@@ -614,6 +692,12 @@ public final class AppSessionViewModel {
             try? await store.saveGlobalAvatarStyle(style)
             _ = try? await http.setHostSettings(["defaultBotAvatarStyle": .string(style.rawValue)])
         }
+    }
+
+    public func setWidgetStyle(_ config: WidgetStyleConfig) {
+        widgetStyle = config
+        WidgetDeckSharedStore.saveStyle(config)
+        onWidgetDeckUpdated?()
     }
 
     public func setHapticsEnabled(_ enabled: Bool) {
@@ -889,6 +973,9 @@ public final class AppSessionViewModel {
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         isAvatarStylePresented = false
         let deviceId = account.deviceId.isEmpty ? getOrCreateInstallId() : account.deviceId
         let user = PairUser(
@@ -923,6 +1010,8 @@ public final class AppSessionViewModel {
         activityInbox = []
         activityInboxRevision += 1
         activeVoiceCallNudge = nil
+        activeIncomingCall = nil
+        pendingIncomingCallId = nil
         transcriptTailCache.removeAll()
         tailPrefetchTimestamps.removeAll()
         tailPrefetchInFlight.removeAll()
@@ -1043,6 +1132,9 @@ public final class AppSessionViewModel {
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         showOnboarding = false
         pluginRuntime = nil
         pluginAccentHex = nil
@@ -1051,6 +1143,8 @@ public final class AppSessionViewModel {
         activityInbox = []
         activityInboxRevision += 1
         activeVoiceCallNudge = nil
+        activeIncomingCall = nil
+        pendingIncomingCallId = nil
         transcriptTailCache.removeAll()
         tailPrefetchTimestamps.removeAll()
         tailPrefetchInFlight.removeAll()
@@ -1091,6 +1185,9 @@ public final class AppSessionViewModel {
         isSettingsPresented = false
         isConnectorsPresented = false
         isPluginsPresented = false
+        isWorkbenchPresented = false
+        activeWorkbenchTabId = nil
+        workbenchLaunchParams = nil
         showOnboarding = true
     }
 
@@ -1518,6 +1615,7 @@ public final class AppSessionViewModel {
                 let finalResetSSE = resetSSE
                 guard !Task.isCancelled, self.isForegroundScene else { return }
                 async let focusTask: Void = { _ = try? await self.http.setWindowFocused(true) }()
+                async let incomingTask: Void = { await self.refreshActiveIncomingCall() }()
                 async let mainTask: Void = { await self.mainSSE?.resume(resetSession: finalResetSSE) }()
                 async let notifTask: Void = {
                     await self.notifSSE?.setExtraHeaders(["x-rokbot-foreground": "1"], reconnect: false)
@@ -1534,7 +1632,7 @@ public final class AppSessionViewModel {
                     self.scheduleTailcatActivation(link: tc, directURL: directURL, token: token, epoch: self.sessionEpoch)
                 }
                 await self.refreshAll()
-                _ = await (focusTask, mainTask, notifTask)
+                _ = await (focusTask, incomingTask, mainTask, notifTask)
             }
         case .background:
             isForegroundScene = false
@@ -1785,19 +1883,38 @@ public final class AppSessionViewModel {
             isSettingsPresented = false
             isConnectorsPresented = false
             isAvatarStylePresented = false
-            pendingPluginPanel = PluginPanelLaunchTarget(
-                pluginId: pluginId,
-                conversationId: conversationId,
-                machineId: machineId,
-                tabId: tabId
-            )
+            let cid = pluginId == "coding-agents" ? "coding-workbench" : pluginId
+            let matchedTab = normalizedWorkbenchTabs.first {
+                ($0.id == tabId) || ($0.pluginId == cid) || ($0.id == cid)
+            }
+            if let matchedTab {
+                openWorkbench(
+                    tabId: matchedTab.id,
+                    params: WorkbenchLaunchParams(
+                        tabId: matchedTab.id,
+                        machineId: machineId,
+                        conversationId: conversationId
+                    )
+                )
+            } else {
+                pendingPluginPanel = PluginPanelLaunchTarget(
+                    pluginId: pluginId,
+                    conversationId: conversationId,
+                    machineId: machineId,
+                    tabId: tabId
+                )
+            }
         case .agent(let id):
             guard isPaired else { return }
             isSettingsPresented = false
             isConnectorsPresented = false
             isAvatarStylePresented = false
             if id.lowercased() == "agy-remote" {
-                pendingPluginPanel = PluginPanelLaunchTarget(pluginId: "agy-remote")
+                if normalizedWorkbenchTabs.contains(where: { $0.id == "agy-remote" || $0.pluginId == "agy-remote" }) {
+                    openWorkbench(tabId: "agy-remote")
+                } else {
+                    pendingPluginPanel = PluginPanelLaunchTarget(pluginId: "agy-remote")
+                }
             } else {
                 activeChatAgentId = id
             }
@@ -1810,6 +1927,27 @@ public final class AppSessionViewModel {
             let target = home.agent(for: id)
             if target?.isGroup != true {
                 startVoiceCall(agentId: id)
+            }
+        case .incomingCall(let agentId, let callId, let autoAccept):
+            guard isPaired else { return }
+            isSettingsPresented = false
+            isConnectorsPresented = false
+            isAvatarStylePresented = false
+            activeChatAgentId = agentId
+            onCancelIncomingCallNotification?(callId)
+            if autoAccept {
+                if activeIncomingCall?.callId == callId {
+                    activeIncomingCall = nil
+                }
+                Task { [weak self] in
+                    guard let self else { return }
+                    _ = try? await self.http.respondIncomingCall(callId: callId, action: "accept")
+                }
+                startVoiceCall(agentId: agentId, incomingCallId: callId)
+            } else {
+                Task { [weak self] in
+                    await self?.refreshActiveIncomingCall()
+                }
             }
         case .settings(let anchor, let agentId):
             if !isPaired {
@@ -1935,9 +2073,12 @@ public final class AppSessionViewModel {
 
     // MARK: - App-Wide Voice Call Controls
 
-    public func startVoiceCall(agentId: String) {
+    public func startVoiceCall(agentId: String, incomingCallId: String? = nil) {
         if activeVoiceCallNudge?.agentId == agentId {
             activeVoiceCallNudge = nil
+        }
+        if let incomingCallId, !incomingCallId.isEmpty {
+            pendingIncomingCallId = incomingCallId
         }
         if let hostId = hostProfile?.hostId, !hostId.isEmpty {
             voiceCall.configure(hostId: hostId)
@@ -1952,6 +2093,11 @@ public final class AppSessionViewModel {
         voiceCallAgentId = agentId
         isVoiceCallExpanded = true
         isVoiceCallPresented = true
+    }
+
+    public func consumePendingIncomingCallId() -> String? {
+        defer { pendingIncomingCallId = nil }
+        return pendingIncomingCallId
     }
 
     public func minimizeVoiceCall() {
@@ -2344,7 +2490,15 @@ public final class AppSessionViewModel {
             mergeTranscriptEventIntoCache(event)
             activeTranscriptListener?(event)
 
-        case "reasoning", "task-progress":
+        case "reasoning":
+            activeTranscriptListener?(event)
+
+        case "task-progress":
+            if let agentId = event.payload["agentId"]?.text, !agentId.isEmpty {
+                let snap = event.payload["snapshot"] ?? event.payload["activeProgress"]
+                let parsed = snap.flatMap(AgentActiveProgress.init(json:))
+                home.updateAgentActiveProgress(agentId: agentId, progress: parsed)
+            }
             activeTranscriptListener?(event)
 
         case "notifications-read":
@@ -2365,6 +2519,9 @@ public final class AppSessionViewModel {
 
         case "voice-call-nudge":
             handleVoiceCallNudge(event.payload)
+
+        case "incoming-call":
+            handleIncomingCallEvent(event.payload)
 
         case "activity-inbox":
             Task { [weak self] in
@@ -2403,6 +2560,78 @@ public final class AppSessionViewModel {
         activeVoiceCallNudge = nil
         startVoiceCall(agentId: nudge.agentId)
     }
+
+    // MARK: - Proactive Incoming Call Popup
+
+    public func handleIncomingCallEvent(_ payload: JSONValue) {
+        let action = payload["action"]?.text ?? ""
+        let callId = payload["callId"]?.text ?? ""
+        guard !callId.isEmpty else { return }
+        if action == "ringing" {
+            guard !voiceCall.isCallActive else { return }
+            if let call = IncomingVoiceCall(json: payload) {
+                activeIncomingCall = call
+            }
+        } else if action == "accepted" || action == "declined" || action == "missed" || action == "cancelled" {
+            onCancelIncomingCallNotification?(callId)
+            if activeIncomingCall?.callId == callId {
+                activeIncomingCall = nil
+            }
+        }
+    }
+
+    public func refreshActiveIncomingCall() async {
+        guard isPaired, !voiceCall.isCallActive else { return }
+        if let call = try? await http.getActiveIncomingCall() {
+            activeIncomingCall = call
+        }
+    }
+
+    public func acceptIncomingCall(_ call: IncomingVoiceCall) {
+        activeIncomingCall = nil
+        onCancelIncomingCallNotification?(call.callId)
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.http.respondIncomingCall(callId: call.callId, action: "accept")
+        }
+        startVoiceCall(agentId: call.agentId, incomingCallId: call.callId)
+    }
+
+    public func declineIncomingCall(_ call: IncomingVoiceCall) {
+        activeIncomingCall = nil
+        onCancelIncomingCallNotification?(call.callId)
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.http.respondIncomingCall(callId: call.callId, action: "decline")
+        }
+    }
+
+    #if DEBUG
+    public func presentDebugIncomingCall(
+        agentId: String? = nil,
+        agentName: String? = nil,
+        reason: String? = nil,
+        urgent: Bool = false
+    ) {
+        let matched = (agentId.flatMap { home.agent(for: $0) }) ?? home.agents.first(where: { !$0.isGroup })
+        let id = agentId?.isEmpty == false ? agentId! : (matched?.id ?? "nova")
+        let name = agentName?.isEmpty == false ? agentName! : (matched?.name ?? "Nova")
+        activeIncomingCall = IncomingVoiceCall(
+            callId: "debug-\(UUID().uuidString.prefix(8))",
+            agentId: id,
+            agentName: name,
+            agentTitle: matched?.title ?? L10n.t("AI 专属助理", "AI Assistant"),
+            avatarColor: matched?.avatarColor ?? "#3B82F6",
+            avatarShape: matched?.avatarShape ?? "orb",
+            avatarStyle: matched?.avatarStyle.rawValue,
+            avatarUrl: matched?.avatarUrl,
+            reason: (reason?.isEmpty == false)
+                ? reason
+                : L10n.t("部署已完成，有个上线细节想和你快速确认一下", "Deployment is complete — quick detail to confirm with you"),
+            urgent: urgent
+        )
+    }
+    #endif
 
     public func loadActivityInbox(status: String? = nil, agentId: String? = nil, limit: Int = 50) async {
         guard isPaired else { return }
@@ -2543,6 +2772,23 @@ public final class AppSessionViewModel {
     }
 
     private func handleNotificationSSE(_ event: HostSSEEvent) async {
+        if let notif = HostNotification(json: event.payload),
+           notif.type.lowercased() == "incoming-call" {
+            let action = event.payload["action"]?.text ?? "ringing"
+            let callId = event.payload["callId"]?.text ?? ""
+            if action == "ringing" {
+                if !isForegroundScene {
+                    onIncomingNotification?(notif)
+                } else {
+                    Task { [weak self] in
+                        await self?.refreshActiveIncomingCall()
+                    }
+                }
+            } else if !callId.isEmpty {
+                onCancelIncomingCallNotification?(callId)
+            }
+            return
+        }
         if let id = event.id, let hostId = hostProfile?.hostId {
             scheduleLastEventIdSave(stream: "notifications", hostId: hostId, id: id)
         }

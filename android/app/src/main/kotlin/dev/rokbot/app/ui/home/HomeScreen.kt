@@ -114,6 +114,8 @@ import dev.rokbot.app.data.local.LocalCacheDb
 import dev.rokbot.app.data.local.OutboxItemEntity
 import dev.rokbot.app.data.model.AgentSummary
 import dev.rokbot.app.data.model.SidebarSection
+import dev.rokbot.app.ui.plugins.LucideTerminalIcon
+import dev.rokbot.app.data.model.normalizedWorkbenchTabs
 import dev.rokbot.app.data.remote.StreamConnectionState
 import dev.rokbot.app.data.repo.ChatRepository
 import dev.rokbot.app.data.repo.GroupedAgents
@@ -355,6 +357,7 @@ fun HomeScreen(
     onOpenSettings: () -> Unit,
     onOpenSettingsTarget: (SettingsSearchTarget) -> Unit = { onOpenSettings() },
     onOpenConnectors: () -> Unit,
+    onOpenWorkbench: (String?) -> Unit = {},
     onOpenPairing: () -> Unit,
     onOpenNotificationSettings: () -> Unit = onOpenSettings,
     onOpenChatEntry: (agentId: String, entryId: String?) -> Unit = { id, _ -> onOpenChat(id) },
@@ -471,6 +474,14 @@ fun HomeScreen(
     }
     val hiddenAgents = remember(state.agents) {
         state.agents.filter { it.isHiddenFromSidebar }
+    }
+    val workbenchTabs = remember(state.pluginRuntime) {
+        state.pluginRuntime?.normalizedWorkbenchTabs().orEmpty()
+    }
+    LaunchedEffect(state.isPaired) {
+        if (state.isPaired && state.pluginRuntime == null) {
+            repository.refreshPluginRuntime()
+        }
     }
     LaunchedEffect(state.unreadFilter) {
         if (state.unreadFilter != "all") {
@@ -1367,7 +1378,12 @@ fun HomeScreen(
                         )
                         .zIndex(25f),
                     showConnectors = isAdminRole,
+                    showWorkbench = workbenchTabs.isNotEmpty(),
                     onConnectorsClick = onOpenConnectors,
+                    onWorkbenchClick = {
+                        rbHaptics.tick()
+                        onOpenWorkbench(null)
+                    },
                     onSearchClick = {
                         rbHaptics.tick()
                         isSearchActive = true
@@ -3641,7 +3657,7 @@ private fun HomeAgentRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                    } else if (groupKey == HomeGroupKey.RUNNING || agent.isRunning || agent.isComposingMessage) {
+                    } else if (groupKey == HomeGroupKey.RUNNING || agent.isRunning || agent.isComposingMessage || TranscriptNormalizer.hasActiveBackgroundWork(agent)) {
                         val preview = remember(
                             agent.id, agent.activeProgress, agent.lastMessagePreview, agent.isComposingMessage, isZh
                         ) {
@@ -3658,30 +3674,100 @@ private fun HomeAgentRow(
                         val lastAuthorName = remember(lastAuthorId, allAgents) {
                             if (lastAuthorId != null) allAgents.find { it.id == lastAuthorId }?.name else null
                         }
-                        val rawPreview = remember(
+                        val parsedPreview = remember(
                             agent.id, groupKey, agent.pendingAction, agent.lastMessagePreview,
-                            agent.lastEntry, agent.title, agent.description, lastAuthorName, isZh
+                            agent.lastEntry, agent.title, agent.description, isZh
                         ) {
-                            buildAgentPreview(agent, groupKey, allAgents, isZh, preserveInlineMarkdown = true)
+                            TranscriptNormalizer.parseRichPreview(agent, groupKey, allAgents, isZh)
                         }
                         val baseColor = if (groupKey == HomeGroupKey.PENDING) colors.warning else colors.textSecondary
-                        val richPreview = remember(rawPreview, baseColor, colors.textPrimary, colors.bgSurface2) {
+                        val richPreview = remember(parsedPreview.body, baseColor, colors.textPrimary, colors.bgSurface2) {
                             buildRichPreviewAnnotatedString(
-                                raw = rawPreview,
+                                raw = parsedPreview.body,
                                 baseColor = baseColor,
                                 strongColor = colors.textPrimary,
                                 codeBg = colors.bgSurface2,
                                 alreadyNormalized = true
                             )
                         }
-                        Text(
-                            text = richPreview,
-                            color = baseColor,
-                            fontSize = RokBotType.listPreviewSize,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier.weight(1f)
-                        )
+                        ) {
+                            if (!lastAuthorName.isNullOrBlank()) {
+                                Text(
+                                    text = "$lastAuthorName:",
+                                    color = baseColor,
+                                    fontSize = RokBotType.listPreviewSize,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            parsedPreview.mediaKind?.let { mk ->
+                                val (icon, label) = when (mk) {
+                                    TranscriptNormalizer.PreviewMediaKind.VOICE ->
+                                        Icons.Rounded.GraphicEq to (if (isZh) "语音" else "Voice")
+                                    TranscriptNormalizer.PreviewMediaKind.VOICE_CALL ->
+                                        Icons.Rounded.Phone to (if (isZh) "通话" else "Call")
+                                    TranscriptNormalizer.PreviewMediaKind.IMAGE ->
+                                        Icons.Rounded.Image to (if (isZh) "图片" else "Photo")
+                                    TranscriptNormalizer.PreviewMediaKind.VIDEO ->
+                                        Icons.Rounded.Videocam to (if (isZh) "视频" else "Video")
+                                    TranscriptNormalizer.PreviewMediaKind.FILE ->
+                                        Icons.Rounded.AttachFile to (if (isZh) "文件" else "File")
+                                }
+                                val badgeText = if ((parsedPreview.mediaCount ?: 1) > 1) "$label ×${parsedPreview.mediaCount}" else label
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(colors.bgSurface2)
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = colors.textPrimary,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Text(
+                                        text = badgeText,
+                                        color = colors.textPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            parsedPreview.toneTags.forEach { tone ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(colors.bgSurface2.copy(alpha = 0.75f))
+                                        .padding(horizontal = 4.5.dp, vertical = 0.5.dp)
+                                ) {
+                                    Text(
+                                        text = tone,
+                                        color = colors.textSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontStyle = FontStyle.Italic,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            if (parsedPreview.body.isNotEmpty()) {
+                                Text(
+                                    text = richPreview,
+                                    color = baseColor,
+                                    fontSize = RokBotType.listPreviewSize,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
                     }
 
                     if (outboxCount > 0) {
@@ -3760,7 +3846,10 @@ private fun buildAgentPreview(
         }
     }
     if (groupKey == HomeGroupKey.RUNNING) {
-        val prog = agent.activeProgress?.currentStep ?: agent.activeProgress?.title
+        val prog = agent.activeProgress?.workersPreview?.firstOrNull()?.activity?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.currentStep?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.title?.takeIf { it.isNotBlank() }
+            ?: agent.activeProgress?.summary?.takeIf { it.isNotBlank() }
         if (!prog.isNullOrBlank()) return TranscriptNormalizer.stripMarkdownForPreview(prog)
         val streamingPreview = agent.lastMessagePreview?.let { TranscriptNormalizer.stripMarkdownForPreview(it) }
         if (!streamingPreview.isNullOrBlank()) return "$streamingPreview…"
@@ -4010,11 +4099,14 @@ private fun OfflineErrorEmptyState(
 private fun HomeFloatingBottomBar(
     modifier: Modifier = Modifier,
     showConnectors: Boolean = true,
+    showWorkbench: Boolean = false,
     onConnectorsClick: () -> Unit,
+    onWorkbenchClick: () -> Unit = {},
     onSearchClick: () -> Unit
 ) {
     val colors = RokBotPalette
     val connectInteraction = remember { MutableInteractionSource() }
+    val workbenchInteraction = remember { MutableInteractionSource() }
     val searchInteraction = remember { MutableInteractionSource() }
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -4083,7 +4175,34 @@ private fun HomeFloatingBottomBar(
                 }
             }
         }
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(10.dp))
+        }
+        if (showWorkbench) {
+            val workbenchDesc = tr("工作台", "Workbench")
+            Surface(
+                onClick = onWorkbenchClick,
+                interactionSource = workbenchInteraction,
+                shape = CircleShape,
+                color = colors.glassSurface,
+                border = BorderStroke(1.dp, colors.glassStroke),
+                shadowElevation = 0.dp,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .size(44.dp)
+                    .rokBotPressScale(pressedScale = 0.95f, interactionSource = workbenchInteraction)
+                    .rokBotSoftShadow(isCircle = true)
+                    .semantics { contentDescription = workbenchDesc }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = LucideTerminalIcon,
+                        contentDescription = null,
+                        tint = colors.textPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(10.dp))
         }
         Surface(
             onClick = onSearchClick,

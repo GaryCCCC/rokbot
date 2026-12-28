@@ -129,6 +129,18 @@ object SettingsSearchCatalog {
             target = SettingsSearchTarget.AvatarStyle
         ),
         SettingsSearchItem(
+            id = "appearance.widgetStyle",
+            titleZh = "桌面小卡片样式",
+            titleEn = "Home Screen Widgets",
+            subtitleZh = "自定义小卡片配色、密度、实时预览并一键添加到桌面",
+            subtitleEn = "Customize widget style, preview layouts, and pin to Home Screen",
+            sectionZh = SEC_PREF_ZH,
+            sectionEn = SEC_PREF_EN,
+            keywords = listOf("widget", "widgets", "home screen", "xiaokapian", "xkp", "zhuomian", "kapian", "小卡片", "小组件", "桌面", "样式", "预览"),
+            iconKey = "widgets",
+            target = SettingsSearchTarget.Subpage(SettingsSubpageRoute.WIDGET_STYLE, "widget-style")
+        ),
+        SettingsSearchItem(
             id = "appearance.haptics",
             titleZh = "触感反馈",
             titleEn = "Haptics",
@@ -262,11 +274,11 @@ object SettingsSearchCatalog {
             id = "vault",
             titleZh = "密钥保险库",
             titleEn = "Vault Secrets",
-            subtitleZh = "加密环境变量与全局 / Bot 密钥",
-            subtitleEn = "Encrypted env vars and global/Bot secrets",
+            subtitleZh = "新增、编辑、查看与删除加密环境变量及密钥",
+            subtitleEn = "Create, edit, reveal & delete encrypted env vars and secrets",
             sectionZh = SEC_MODEL_ZH,
             sectionEn = SEC_MODEL_EN,
-            keywords = listOf("vault", "secrets", "secret", "env", "miyao", "baoxianku", "my", "bxk", "api key"),
+            keywords = listOf("vault", "secrets", "secret", "env", "miyao", "baoxianku", "my", "bxk", "api key", "edit", "bianji", "xiugai"),
             iconKey = "key",
             target = SettingsSearchTarget.Vault,
             isSection = true
