@@ -923,6 +923,7 @@ export class ModelRouter {
     snapshot?: TurnRouteSnapshot,
     selectMessagesForProvider?: (maxImages?: number) => StreamRequest['messages'],
   ): AsyncGenerator<{ event: StreamEvent; candidate: ResolvedCandidate }, void, void> {
+    const routeSnapshot = snapshot ?? this.snapshotRoute(agentId, scenario);
     let candidates = this.resolveCandidates(agentId, scenario, snapshot);
     const ownerAgent = this.db.getAgentRecord(agentId);
     const ownerUserId = ownerAgent?.ownerUserId;
@@ -1029,10 +1030,26 @@ export class ModelRouter {
             cand.providerConfig?.defaultMaxImagesPerRequest;
           const effectiveMessages = (() => {
             // Planned requests own the final image selection, including on failover.
-            if (selectMessagesForProvider) return selectMessagesForProvider(maxImagesLimit);
-            if (!maxImagesLimit || maxImagesLimit <= 0) return req.messages;
+            const baseMessages = selectMessagesForProvider
+              ? selectMessagesForProvider(cand.supportsVision === false ? undefined : maxImagesLimit)
+              : req.messages;
+            if (cand.supportsVision === false) {
+              const droppedNote = '[Image omitted: model does not support vision]';
+              let changed = false;
+              const stripped = baseMessages.map((m) => {
+                if (m.role !== 'user' || !m.images || m.images.length === 0) return m;
+                changed = true;
+                const { images: _images, ...rest } = m;
+                return {
+                  ...rest,
+                  content: m.content ? `${m.content}\n${droppedNote}` : droppedNote,
+                };
+              });
+              return changed ? stripped : baseMessages;
+            }
+            if (selectMessagesForProvider || !maxImagesLimit || maxImagesLimit <= 0) return baseMessages;
             let remaining = maxImagesLimit;
-            const out = req.messages.slice();
+            const out = baseMessages.slice();
             for (let mi = out.length - 1; mi >= 0; mi--) {
               const m = out[mi]!;
               if (m.role !== 'user' || !m.images || m.images.length === 0) continue;
@@ -1104,7 +1121,8 @@ export class ModelRouter {
             this.pinnedCandidate.delete(pinKey);
             this.pinnedCandidate.set(pinKey, {
               profileId: cand.profileId,
-              primaryProfileId: candidates[0]?.profileId ?? cand.profileId,
+              primaryProfileId:
+                routeSnapshot.orderedItems[0]?.profileId ?? candidates[0]?.profileId ?? cand.profileId,
               expiresAtMs: Date.now() + 5 * 60_000,
             });
           }
