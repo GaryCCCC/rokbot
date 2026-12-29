@@ -1019,8 +1019,7 @@ export class ConnectorsManager {
     const hadSessionId = Boolean(headers['Mcp-Session-Id']);
     const resp = await this.fetchImpl(endpointUrl, {
       method: 'POST',
-      // Custom API-key headers can survive cross-origin redirects.
-      ...(connRow && isHttpMcp(connRow.kind) ? { redirect: 'error' as const } : {}),
+      redirect: 'error',
       headers,
       body,
       ...(opts?.signal ? { signal: opts.signal } : {}),

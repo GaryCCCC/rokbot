@@ -284,6 +284,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
     const resp = await this.fetchImpl(rawUrl, {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      redirect: 'error',
     });
     let json: Record<string, unknown> | null = null;
     try {
@@ -331,6 +332,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           method: 'initialize',
           params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'rokbot-host', version: '0.1.0' } },
         }),
+        redirect: 'error',
       });
       const hinted = parseResourceMetadataHeader(probeResp.headers.get('www-authenticate'));
       if (hinted) candidateResourceMetaUrls.push(hinted);
@@ -476,6 +478,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           response_types: ['code'],
           token_endpoint_auth_method: preferredMethod,
         }),
+        redirect: 'error',
       });
       if (!regResp.ok) {
         const errText = await regResp.text();
@@ -857,6 +860,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
         method: 'POST',
         headers,
         body: form.toString(),
+        redirect: 'error',
       });
       const rawText = await resp.text();
       if (!resp.ok) {
@@ -1008,6 +1012,7 @@ export class OAuthPkceManager implements AccountTokenRefresher {
           method: 'POST',
           headers,
           body: form.toString(),
+          redirect: 'error',
         });
         const rawText = await resp.text();
         if (!resp.ok) {
