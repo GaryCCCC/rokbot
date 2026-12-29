@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { stripCliContextFlags } from '../src/main.mjs';
 import { isPidAlive } from '../src/lib/host-runtime.mjs';
 import { writeState } from '../src/lib/state.mjs';
+import { redactSecrets } from '../src/lib/util.mjs';
 import { stopExternalTailcat, tailcatPaths } from '../src/tailcat/manager.mjs';
 
 const RUNNER_SRC = fileURLToPath(new URL('../src/tailcat/runner.mjs', import.meta.url));
@@ -237,4 +238,40 @@ test('runner.mjs uses fileURLToPath(import.meta.url) and resolves Windows paths 
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('redactSecrets preserves long Unix filesystem paths while still redacting tokens and keys', () => {
+  const ciUnixPath = '/tmp/rokbot-cli-home-NSCboK/inst-custom/custom-data';
+  const dotDirUnixPath = '/home/runner/.rokbot/instances/prod-cluster-alpha/custom-data-dir';
+  assert.ok(ciUnixPath.length >= 48);
+  assert.ok(dotDirUnixPath.length >= 60);
+
+  assert.equal(redactSecrets(ciUnixPath), ciUnixPath);
+  assert.equal(redactSecrets(dotDirUnixPath), dotDirUnixPath);
+  const jsonLine = JSON.stringify({ dataDir: ciUnixPath, altDir: dotDirUnixPath });
+  assert.equal(redactSecrets(jsonLine), jsonLine);
+
+  // Real secrets must remain redacted
+  assert.equal(redactSecrets('key=sk-proj-1234567890abcdef1234567890abcdef'), 'key=<redacted>');
+  assert.equal(redactSecrets('tok=ghp_1234567890abcdef1234567890abcdef'), 'tok=<redacted>');
+  assert.equal(
+    redactSecrets('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.signature'),
+    'Authorization: <redacted>',
+  );
+  assert.equal(
+    redactSecrets('peer=nodekey:0123456789abcdef0123456789abcdef0123456789abcdef'),
+    'peer=nodekey:<redacted>',
+  );
+
+  // 64-char base64 tokens (with '+' and '/' or '/' alone in the middle) must still be redacted
+  const b64WithPlusAndSlash = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const b64WithSlashOnly = 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3ODkw/1234567890abcde';
+  assert.equal(b64WithPlusAndSlash.length, 64);
+  assert.equal(b64WithSlashOnly.length, 64);
+  assert.equal(redactSecrets(`secret=${b64WithPlusAndSlash}`), 'secret=<redacted>');
+  assert.equal(redactSecrets(`secret=${b64WithSlashOnly}`), 'secret=<redacted>');
+
+  // A Unix-like path whose segment itself is a 48+ char secret must still be redacted
+  const pathWithSecretSegment = '/api/v1/tokens/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  assert.equal(redactSecrets(pathWithSecretSegment), '<redacted>');
 });
