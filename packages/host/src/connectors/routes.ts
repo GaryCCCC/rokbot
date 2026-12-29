@@ -3,7 +3,12 @@ import type { EventBus } from '../events/bus.js';
 import type { CuaRelay } from '../kernel/cua-relay.js';
 import { badRequest, forbidden, notFound, readJson, sendJson } from '../util/http.js';
 import type { ComposioGatewayManager } from './composio.js';
-import type { ConnectorsManager } from './manager.js';
+import {
+  HOST_ONLY_CONNECTOR_IDS,
+  isHostOnlyConnector,
+  normalizeConnectorId,
+  type ConnectorsManager,
+} from './manager.js';
 import type { OAuthPkceManager, TokenEndpointAuthMethod } from './oauth.js';
 
 export interface ConnectorRouteContext {
@@ -15,21 +20,106 @@ export interface ConnectorRouteContext {
   origin?: string;
 }
 
-const HOST_ONLY_CONNECTOR_IDS = new Set([
-  'mcp-filesystem',
-  'mcp-git',
-  'mcp-sqlite',
-  'mcp-fetch',
-  'cua-driver',
+const FORBIDDEN_HTTP_EXTRA_CRED_KEYS = new Set([
+  'mcpendpointurl',
+  'tokenurl',
+  'clientid',
+  'clientsecret',
+  'tokenendpointauthmethod',
+  'resource',
+  'authprovider',
+  'externalaccountid',
+  'toolkitslug',
+  'demo',
 ]);
 
+const MEMBER_ALLOWED_AUTH_PROVIDERS = new Set(['token', 'app-secret', 'demo']);
+const ADMIN_ALLOWED_AUTH_PROVIDERS = new Set(['oauth', 'mcp-oauth', 'composio', 'token', 'app-secret', 'demo']);
+
 function isHostOnlyConnectorInput(input: { id?: unknown; catalogId?: unknown; kind?: unknown }): boolean {
-  const id = typeof input.id === 'string' ? input.id.trim().toLowerCase() : '';
-  const catalogId = typeof input.catalogId === 'string' ? input.catalogId.trim().toLowerCase() : '';
-  const kind = typeof input.kind === 'string' ? input.kind.trim().toLowerCase() : '';
-  if (HOST_ONLY_CONNECTOR_IDS.has(id) || HOST_ONLY_CONNECTOR_IDS.has(catalogId)) return true;
-  if (kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') return true;
-  return false;
+  return isHostOnlyConnector({
+    id: typeof input.id === 'string' ? input.id : undefined,
+    catalogId: typeof input.catalogId === 'string' ? input.catalogId : undefined,
+    kind: typeof input.kind === 'string' ? input.kind : undefined,
+  });
+}
+
+function buildSanitizedAddAccountInput(
+  body: Record<string, unknown>,
+  role: 'admin' | 'member',
+  userId: string | undefined,
+): Parameters<ConnectorsManager['addAccount']>[1] {
+  if (body.extraCredentials !== undefined && body.extraCredentials !== null) {
+    if (typeof body.extraCredentials !== 'object' || Array.isArray(body.extraCredentials)) {
+      throw badRequest('extraCredentials must be a plain object');
+    }
+    const keys = Object.keys(body.extraCredentials as Record<string, unknown>);
+    if (keys.some((k) => FORBIDDEN_HTTP_EXTRA_CRED_KEYS.has(k.trim().toLowerCase()))) {
+      throw role === 'admin'
+        ? badRequest('extraCredentials cannot override managed OAuth/MCP fields')
+        : forbidden('extraCredentials contains restricted fields');
+    }
+    if (role !== 'admin' && keys.length > 0) {
+      throw forbidden('extraCredentials is not allowed on direct account creation');
+    }
+  }
+
+  const rawExtId = typeof body.externalAccountId === 'string' ? body.externalAccountId.trim() : '';
+  if (role !== 'admin' && (rawExtId || body.externalAccountId !== undefined)) {
+    throw forbidden('cannot set externalAccountId directly; use the OAuth/Composio connect flow');
+  }
+
+  const rawAuthProvider = typeof body.authProvider === 'string' ? body.authProvider.trim() : '';
+  if (rawAuthProvider) {
+    const allowed = role === 'admin' ? ADMIN_ALLOWED_AUTH_PROVIDERS : MEMBER_ALLOWED_AUTH_PROVIDERS;
+    if (!allowed.has(rawAuthProvider)) {
+      throw forbidden('cannot set managed authProvider directly; use the OAuth/Composio connect flow');
+    }
+  }
+
+  const str = (key: string): string | undefined =>
+    typeof body[key] === 'string' ? (body[key] as string) : undefined;
+  const effectiveToken =
+    (typeof body.accessToken === 'string' && body.accessToken.trim()) ||
+    (typeof body.token === 'string' && body.token.trim()) ||
+    undefined;
+
+  const scopes = Array.isArray(body.scopes)
+    ? body.scopes.filter((s): s is string => typeof s === 'string')
+    : undefined;
+  const expiresAtMs =
+    body.expiresAtMs === null
+      ? null
+      : typeof body.expiresAtMs === 'number' && Number.isFinite(body.expiresAtMs)
+        ? body.expiresAtMs
+        : undefined;
+
+  return {
+    ...(str('label') !== undefined ? { label: str('label') } : {}),
+    ...(str('email') !== undefined ? { email: str('email') } : {}),
+    ...(str('subject') !== undefined ? { subject: str('subject') } : {}),
+    ...(effectiveToken ? { accessToken: effectiveToken } : {}),
+    ...(str('refreshToken') !== undefined ? { refreshToken: str('refreshToken') } : {}),
+    ...(str('apiKey') !== undefined ? { apiKey: str('apiKey') } : {}),
+    ...(str('appId') !== undefined ? { appId: str('appId') } : {}),
+    ...(str('appSecret') !== undefined ? { appSecret: str('appSecret') } : {}),
+    ...(str('appKey') !== undefined ? { appKey: str('appKey') } : {}),
+    ...(str('corpId') !== undefined ? { corpId: str('corpId') } : {}),
+    ...(str('agentId') !== undefined ? { agentId: str('agentId') } : {}),
+    ...(str('corpSecret') !== undefined ? { corpSecret: str('corpSecret') } : {}),
+    ...(str('webhookUrl') !== undefined ? { webhookUrl: str('webhookUrl') } : {}),
+    ...(str('region') !== undefined ? { region: str('region') } : {}),
+    ...(str('connectionString') !== undefined ? { connectionString: str('connectionString') } : {}),
+    ...(rawAuthProvider
+      ? { authProvider: rawAuthProvider as Parameters<ConnectorsManager['addAccount']>[1]['authProvider'] }
+      : {}),
+    ...(role === 'admin' && rawExtId ? { externalAccountId: rawExtId } : {}),
+    ...(typeof body.demo === 'boolean' ? { demo: body.demo } : {}),
+    ...(scopes !== undefined ? { scopes } : {}),
+    ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+    ...(typeof body.setDefault === 'boolean' ? { setDefault: body.setDefault } : {}),
+    ownerUserId: role === 'admin' ? null : (userId ?? null),
+  };
 }
 
 function getConnectorOwnerRow(
@@ -53,13 +143,7 @@ function assertConnectorManageAccess(
     }
     return;
   }
-  if (
-    HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase()) ||
-    (meta.catalogId && HOST_ONLY_CONNECTOR_IDS.has(meta.catalogId.toLowerCase())) ||
-    meta.kind === 'stdio' ||
-    meta.kind === 'local-mcp' ||
-    meta.kind === 'cua'
-  ) {
+  if (isHostOnlyConnector({ id: connId, catalogId: meta.catalogId, kind: meta.kind })) {
     throw forbidden('admin permission required for host-local connector');
   }
   if (!meta.ownerUserId || !userId || meta.ownerUserId !== userId) {
@@ -100,31 +184,59 @@ export async function handleConnectorRoutes(
     }
     if (method === 'POST') {
       const body = (await readJson(req, 256 * 1024)) as Record<string, unknown>;
-      if (role !== 'admin' && isHostOnlyConnectorInput(body)) {
+      const catalogIdRaw = typeof body.catalogId === 'string' ? body.catalogId.trim() : '';
+      const idRaw = typeof body.id === 'string' ? body.id.trim() : '';
+      const normalizedId = idRaw ? normalizeConnectorId(idRaw) : '';
+      const normalizedCatalogId = catalogIdRaw ? normalizeConnectorId(catalogIdRaw) : '';
+
+      if (
+        role !== 'admin' &&
+        isHostOnlyConnectorInput({
+          id: normalizedId || idRaw,
+          catalogId: normalizedCatalogId || catalogIdRaw,
+          kind: body.kind,
+        })
+      ) {
         throw forbidden('admin permission required to install local/host MCP connectors');
       }
       if (!userId && role !== 'admin') {
         throw forbidden('authentication required');
       }
-      const catalogIdRaw = typeof body.catalogId === 'string' ? body.catalogId.trim() : '';
-      const idRaw = typeof body.id === 'string' ? body.id.trim() : '';
+
       const matchedCat = connectors
         .listCatalog()
-        .find((c) => (catalogIdRaw && c.id === catalogIdRaw) || (idRaw && (c.id === idRaw || c.slug === idRaw)));
+        .find(
+          (c) =>
+            (catalogIdRaw && (c.id === catalogIdRaw || c.id === normalizedCatalogId)) ||
+            (idRaw && (c.id === idRaw || c.slug === idRaw || c.id === normalizedId || c.slug === normalizedId)),
+        );
+      if (
+        role !== 'admin' &&
+        matchedCat &&
+        (isHostOnlyConnector({ id: matchedCat.id, kind: matchedCat.kind }) || matchedCat.category === 'local')
+      ) {
+        throw forbidden('admin permission required to install local/host MCP connectors');
+      }
       const isSharedOAuthApp =
         Boolean(matchedCat) &&
-        !HOST_ONLY_CONNECTOR_IDS.has(matchedCat!.id.toLowerCase()) &&
+        !isHostOnlyConnector({ id: matchedCat!.id, kind: matchedCat!.kind }) &&
         matchedCat!.category !== 'local' &&
         matchedCat!.kind === 'oauth';
 
-      const targetCheckId = idRaw || (isSharedOAuthApp ? matchedCat!.id : '');
+      const targetCheckId =
+        role !== 'admin' && isSharedOAuthApp
+          ? normalizeConnectorId(matchedCat!.id)
+          : normalizedId || (matchedCat ? normalizeConnectorId(matchedCat.id) : '');
+
       if (targetCheckId && role !== 'admin') {
         const existingMeta = getConnectorOwnerRow(connectors, targetCheckId);
         if (existingMeta.exists) {
           if (isSharedOAuthApp && existingMeta.ownerUserId === null && existingMeta.sharedWithMembers) {
+            const visible = connectors.getConnectorForUser(targetCheckId, userId, role);
+            if (!visible) throw forbidden('access denied to connector');
             sendJson(res, 200, {
               ok: true,
-              connector: connectors.getConnectorForUser(targetCheckId, userId, role),
+              connector: visible,
             });
             return true;
           }
@@ -133,23 +245,38 @@ export async function handleConnectorRoutes(
           }
         }
       }
+      if (targetCheckId && role === 'admin') {
+        const existingMeta = getConnectorOwnerRow(connectors, targetCheckId);
+        if (existingMeta.exists && existingMeta.ownerUserId && userId && existingMeta.ownerUserId !== userId) {
+          throw forbidden('cannot manage another user connector');
+        }
+      }
 
       const installPayload =
         role === 'admin'
           ? {
               ...body,
+              ...(normalizedId ? { id: normalizedId } : {}),
               ownerUserId: null,
               sharedWithMembers:
                 body.sharedWithMembers !== undefined ? Boolean(body.sharedWithMembers) : isSharedOAuthApp,
             }
           : isSharedOAuthApp
             ? { catalogId: matchedCat!.id, ownerUserId: null, sharedWithMembers: true }
-            : { ...body, ownerUserId: userId ?? null, sharedWithMembers: false };
+            : {
+                ...body,
+                ...(normalizedId ? { id: normalizedId } : {}),
+                ownerUserId: userId ?? null,
+                sharedWithMembers: false,
+              };
 
       const installed = connectors.installConnector(
         installPayload as Parameters<ConnectorsManager['installConnector']>[0],
       );
-      const out = role === 'admin' ? installed : (connectors.getConnectorForUser(installed.id, userId, role) ?? installed);
+      const out = role === 'admin' ? installed : connectors.getConnectorForUser(installed.id, userId, role);
+      if (!out) {
+        throw forbidden('access denied to connector');
+      }
       sendJson(res, 201, { ok: true, connector: out });
       return true;
     }
@@ -361,7 +488,7 @@ export async function handleConnectorRoutes(
   if (authorizeMatch && method === 'POST') {
     const connId = decodeURIComponent(authorizeMatch[1]!);
     const body = (await readJson(req, 32 * 1024)) as Record<string, unknown>;
-    if (role !== 'admin' && HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase())) {
+    if (role !== 'admin' && isHostOnlyConnector({ id: connId })) {
       throw forbidden('admin permission required for host-local connector');
     }
 
@@ -370,7 +497,7 @@ export async function handleConnectorRoutes(
     if (!connector && !cat) {
       throw notFound(`connector not found: ${connId}`);
     }
-    if (!connector && cat && role !== 'admin' && (HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) || cat.category === 'local')) {
+    if (!connector && cat && role !== 'admin' && (isHostOnlyConnector({ id: cat.id, kind: cat.kind }) || cat.category === 'local')) {
       throw forbidden('admin permission required for host-local connector');
     }
     if (connector && role !== 'admin') {
@@ -745,15 +872,19 @@ export async function handleConnectorRoutes(
     }
     if (method === 'POST') {
       const body = (await readJson(req, 64 * 1024)) as Record<string, unknown>;
-      let meta = getConnectorOwnerRow(connectors, connId);
+      if (role !== 'admin' && isHostOnlyConnector({ id: connId })) {
+        throw forbidden('admin permission required for host-local connector');
+      }
+      let resolvedConnId = connId;
+      let meta = getConnectorOwnerRow(connectors, resolvedConnId);
       if (!meta.exists) {
         const cat = connectors.findCatalogEntry(connId);
         if (!cat) throw notFound(`connector not found: ${connId}`);
-        if (role !== 'admin' && (HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) || cat.category === 'local')) {
+        if (role !== 'admin' && (isHostOnlyConnector({ id: cat.id, kind: cat.kind }) || cat.category === 'local')) {
           throw forbidden('admin permission required for host-local connector');
         }
         const isSharedOAuth =
-          !HOST_ONLY_CONNECTOR_IDS.has(cat.id.toLowerCase()) &&
+          !isHostOnlyConnector({ id: cat.id, kind: cat.kind }) &&
           cat.category !== 'local' &&
           cat.kind === 'oauth';
         connectors.installConnector({
@@ -762,29 +893,23 @@ export async function handleConnectorRoutes(
           ownerUserId: role === 'admin' || isSharedOAuth ? null : (userId ?? null),
           sharedWithMembers: role === 'admin' || isSharedOAuth,
         });
-        meta = getConnectorOwnerRow(connectors, cat.id);
+        resolvedConnId = cat.id;
+        meta = getConnectorOwnerRow(connectors, resolvedConnId);
       }
       if (role !== 'admin') {
-        if (HOST_ONLY_CONNECTOR_IDS.has(connId.toLowerCase()) || meta.kind === 'stdio' || meta.kind === 'local-mcp' || meta.kind === 'cua') {
+        if (isHostOnlyConnector({ id: resolvedConnId, catalogId: meta.catalogId, kind: meta.kind })) {
           throw forbidden('admin permission required for host-local connector');
         }
         if (meta.ownerUserId !== userId && !(meta.ownerUserId === null && meta.sharedWithMembers)) {
           throw forbidden('access denied to connector');
         }
       }
-      const effectiveToken =
-        (typeof body.accessToken === 'string' && body.accessToken.trim()) ||
-        (typeof body.token === 'string' && body.token.trim()) ||
-        undefined;
-      const account = connectors.addAccount(connId, {
-        ...(body as Parameters<ConnectorsManager['addAccount']>[1]),
-        ...(effectiveToken ? { accessToken: effectiveToken } : {}),
-        ownerUserId: role === 'admin' ? null : (userId ?? null),
-      });
+      const accountInput = buildSanitizedAddAccountInput(body, role, userId);
+      const account = connectors.addAccount(resolvedConnId, accountInput);
       let health: unknown;
       if (body.verify === true) {
         try {
-          health = await connectors.testConnector(connId, { accountId: account.id, userId, role });
+          health = await connectors.testConnector(resolvedConnId, { accountId: account.id, userId, role });
         } catch (err) {
           health = { ok: false, error: err instanceof Error ? err.message : String(err) };
         }

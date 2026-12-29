@@ -68,6 +68,45 @@ function isHttpMcp(kind: string): boolean {
   return kind === 'mcp-http' || kind === 'mcp-sse' || kind === 'mcp' || kind === 'custom';
 }
 
+export const HOST_ONLY_CONNECTOR_IDS: ReadonlySet<string> = new Set([
+  'mcp-filesystem',
+  'mcp-git',
+  'mcp-sqlite',
+  'mcp-fetch',
+  'cua-driver',
+]);
+
+export function normalizeConnectorId(raw: string): string {
+  return raw.trim().replace(/[^A-Za-z0-9._-]/g, '-');
+}
+
+export function isHostOnlyConnectorMeta(meta: {
+  id?: string | null;
+  catalogId?: string | null;
+  kind?: string | null;
+  category?: string | null;
+}): boolean {
+  const rawId = typeof meta.id === 'string' ? meta.id.trim().toLowerCase() : '';
+  const normId = rawId ? normalizeConnectorId(rawId).toLowerCase() : '';
+  const rawCatalogId = typeof meta.catalogId === 'string' ? meta.catalogId.trim().toLowerCase() : '';
+  const normCatalogId = rawCatalogId ? normalizeConnectorId(rawCatalogId).toLowerCase() : '';
+  const kind = typeof meta.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
+  const category = typeof meta.category === 'string' ? meta.category.trim().toLowerCase() : '';
+  if (
+    HOST_ONLY_CONNECTOR_IDS.has(rawId) ||
+    HOST_ONLY_CONNECTOR_IDS.has(normId) ||
+    HOST_ONLY_CONNECTOR_IDS.has(rawCatalogId) ||
+    HOST_ONLY_CONNECTOR_IDS.has(normCatalogId)
+  ) {
+    return true;
+  }
+  if (kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') return true;
+  if (category === 'local') return true;
+  return false;
+}
+
+export const isHostOnlyConnector = isHostOnlyConnectorMeta;
+
 // Custom headers can contain API keys. Accept legacy config.headers, but only
 // persist them alongside the encrypted token, never in listed/exported config.
 function prepareHttpMcpAuth(
@@ -98,30 +137,6 @@ function prepareHttpMcpAuth(
     }
   }
   return auth;
-}
-
-export const HOST_ONLY_CONNECTOR_IDS = new Set([
-  'mcp-filesystem',
-  'mcp-git',
-  'mcp-sqlite',
-  'mcp-fetch',
-  'cua-driver',
-]);
-
-export function isHostOnlyConnectorMeta(meta: {
-  id?: string | null;
-  catalogId?: string | null;
-  kind?: string | null;
-  category?: string | null;
-}): boolean {
-  const id = typeof meta.id === 'string' ? meta.id.trim().toLowerCase() : '';
-  const catalogId = typeof meta.catalogId === 'string' ? meta.catalogId.trim().toLowerCase() : '';
-  const kind = typeof meta.kind === 'string' ? meta.kind.trim().toLowerCase() : '';
-  const category = typeof meta.category === 'string' ? meta.category.trim().toLowerCase() : '';
-  if (HOST_ONLY_CONNECTOR_IDS.has(id) || HOST_ONLY_CONNECTOR_IDS.has(catalogId)) return true;
-  if (kind === 'stdio' || kind === 'local-mcp' || kind === 'cua') return true;
-  if (category === 'local') return true;
-  return false;
 }
 
 function isAuthRequired(err: unknown): boolean {
@@ -626,9 +641,9 @@ export class ConnectorsManager {
       .filter((r) => {
         if (role === 'admin') return true;
         return !isHostOnlyConnectorMeta({
-          id: String(r.id ?? ''),
+          id: r.id ? String(r.id) : null,
           catalogId: r.catalog_id ? String(r.catalog_id) : null,
-          kind: String(r.kind ?? ''),
+          kind: r.kind ? String(r.kind) : null,
         });
       })
       .map((r) => this.mapConnector(r, { viewerUserId: userId, viewerRole: role }));
@@ -648,7 +663,18 @@ export class ConnectorsManager {
     if (!r) return null;
     const owner = r.owner_user_id ? String(r.owner_user_id) : null;
     const shared = Boolean(r.shared_with_members);
-    if (role !== 'admin' && owner !== userId && !(owner === null && shared)) return null;
+    if (role !== 'admin') {
+      if (
+        isHostOnlyConnector({
+          id: r.id ? String(r.id) : null,
+          catalogId: r.catalog_id ? String(r.catalog_id) : null,
+          kind: r.kind ? String(r.kind) : null,
+        })
+      ) {
+        return null;
+      }
+      if (owner !== userId && !(owner === null && shared)) return null;
+    }
     if (role === 'admin' && owner && userId && owner !== userId) return null;
     return this.mapConnector(r, { viewerUserId: userId, viewerRole: role });
   }
@@ -725,9 +751,18 @@ export class ConnectorsManager {
     account?: { label?: string; email?: string; accessToken?: string; apiKey?: string; demo?: boolean };
   }): ExtendedInstalledConnector {
     const catItem = input.catalogId ? this.findCatalogEntry(input.catalogId) : input.id ? this.findCatalogEntry(input.id) : undefined;
-    const id = (input.id?.trim() || catItem?.id || `conn-${uuid().slice(0, 10)}`).replace(/[^A-Za-z0-9._-]/g, '-');
-    const existing = this.getConnector(id);
-    if (existing) {
+    const id = normalizeConnectorId(input.id?.trim() || catItem?.id || `conn-${uuid().slice(0, 10)}`);
+    const ownerUserId = input.ownerUserId ?? null;
+    const catalogId = catItem?.id ?? input.catalogId ?? null;
+    const kind = input.kind?.trim() || catItem?.kind || (input.url ? 'mcp-http' : 'custom');
+    if (ownerUserId !== null && isHostOnlyConnector({ id, catalogId, kind })) {
+      throw new HttpError(403, 'admin permission required to install local/host MCP connectors');
+    }
+    const existingMeta = this.getConnectorOwnershipMeta(id);
+    if (existingMeta.exists) {
+      if (ownerUserId !== null && existingMeta.ownerUserId !== ownerUserId) {
+        throw new HttpError(403, 'connector ID is already owned by another user or host');
+      }
       return this.updateConnector(id, {
         name: input.name,
         enabled: input.enabled,
@@ -741,9 +776,7 @@ export class ConnectorsManager {
     }
 
     const now = Date.now();
-    const catalogId = catItem?.id ?? input.catalogId ?? null;
     const name = input.name?.trim() || catItem?.name || id;
-    const kind = input.kind?.trim() || catItem?.kind || (input.url ? 'mcp-http' : 'custom');
     const category = input.category?.trim() || catItem?.category || 'custom';
     const url = input.url?.trim() || catItem?.endpointUrl || '';
     const enabled = input.enabled !== false;
@@ -768,7 +801,6 @@ export class ConnectorsManager {
           : 'auth-required'
         : 'unknown';
 
-    const ownerUserId = input.ownerUserId ?? null;
     const sharedWithMembers =
       ownerUserId === null &&
       input.sharedWithMembers === true &&
@@ -1006,14 +1038,20 @@ export class ConnectorsManager {
       retriedAuth?: boolean;
       retriedSession?: boolean;
       signal?: AbortSignal;
+      isPerAccountEndpoint?: boolean;
     },
   ): Promise<unknown> {
     const connRow = this.db.db
-      .prepare('SELECT owner_user_id, kind FROM connectors WHERE id = ?')
-      .get(connectorId) as { owner_user_id?: string | null; kind: string } | undefined;
-    const isAdminGlobalConnector = Boolean(connRow && connRow.owner_user_id == null);
+      .prepare('SELECT owner_user_id, shared_with_members, kind FROM connectors WHERE id = ?')
+      .get(connectorId) as { owner_user_id?: string | null; shared_with_members?: number; kind: string } | undefined;
+    const allowPrivateAndLocal = Boolean(
+      connRow &&
+        connRow.owner_user_id == null &&
+        !connRow.shared_with_members &&
+        !opts?.isPerAccountEndpoint,
+    );
     try {
-      await assertSafeFetchUrl(endpointUrl, isAdminGlobalConnector, this.lookupFn, isAdminGlobalConnector);
+      await assertSafeFetchUrl(endpointUrl, allowPrivateAndLocal, this.lookupFn, allowPrivateAndLocal);
     } catch (err) {
       throw new HttpError(403, err instanceof Error ? err.message : 'MCP endpoint blocked by SSRF guard');
     }
@@ -1920,8 +1958,10 @@ export class ConnectorsManager {
     }
 
     // 4. Remote OAuth MCP (Streamable HTTP / SSE) execution with token refresh
+    const accountMcpEndpointUrl =
+      typeof creds.mcpEndpointUrl === 'string' ? creds.mcpEndpointUrl.trim() : '';
     const effectiveMcpUrl =
-      (typeof creds.mcpEndpointUrl === 'string' && creds.mcpEndpointUrl) ||
+      accountMcpEndpointUrl ||
       conn.url ||
       catEntry?.mcpEndpointUrl ||
       '';
@@ -1943,6 +1983,7 @@ export class ConnectorsManager {
               suppressConnectorAuth,
               disableUnscopedAccountFallback: Boolean(caller?.userId),
               signal,
+              isPerAccountEndpoint: Boolean(accountMcpEndpointUrl),
             },
           );
           return { output: result };
