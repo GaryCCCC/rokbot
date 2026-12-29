@@ -309,7 +309,9 @@ describe('ModelRouter adaptiveRouting persistence, failover pin stability, and t
 
     const candidates = router.resolveCandidates('main');
     expect(candidates[0]?.supportsVision).toBe(true);
+    expect(candidates[0]?.visionCapability).toBe('supported');
     expect(candidates[1]?.supportsVision).toBe(false);
+    expect(candidates[1]?.visionCapability).toBe('unsupported');
 
     const messagesWithImages: ChatMessage[] = [
       {
@@ -368,6 +370,66 @@ describe('ModelRouter adaptiveRouting persistence, failover pin stability, and t
     expect(seenPayloads[0]?.host).toBe('text.example');
     expect(typeof seenPayloads[0]?.messages[0]?.content).toBe('string');
     expect(messagesWithImages[0]?.role === 'user' && messagesWithImages[0].images).toHaveLength(1);
+  });
+
+  it('preserves user images for custom models with unknown vision capability', async () => {
+    const db = new HostDatabase(makeTempDir('rokbot-vision-unknown-'));
+    dbs.push(db);
+
+    db.saveModelConfig({
+      version: 1,
+      providers: [
+        {
+          id: 'p-custom',
+          name: 'CustomGateway',
+          apiFormat: 'openai',
+          baseUrl: 'https://custom.example/v1',
+          apiKey: 'k-custom',
+        },
+      ],
+      profiles: [
+        { id: 'prof-custom', name: 'Custom', providerId: 'p-custom', model: 'acme-custom-mm-v1' },
+      ],
+      defaultRoute: { profileId: 'prof-custom', effort: 'default', fallbacks: [] },
+      botRoutes: {},
+      scenarioRoutes: {},
+    });
+
+    const seenMessages: Array<{ role: string; content: unknown }> = [];
+    const mockFetch: FetchLike = async (_url, init) => {
+      const body = JSON.parse(String(init.body ?? '{}')) as {
+        messages: Array<{ role: string; content: unknown }>;
+      };
+      seenMessages.push(...body.messages);
+      return makeOpenAiSseResponse('custom saw image');
+    };
+
+    const router = new ModelRouter(db, {
+      forceDemo: false,
+      fetchImpl: mockFetch,
+    });
+
+    const [cand] = router.resolveCandidates('main');
+    expect(cand?.supportsVision).toBe(false);
+    expect(cand?.visionCapability).toBe('unknown');
+
+    let textOut = '';
+    for await (const { event } of router.streamWithFallback('main', {
+      messages: [
+        {
+          role: 'user',
+          content: 'Inspect this custom image',
+          images: [{ mimeType: 'image/png', base64: 'CCCC' }],
+        },
+      ],
+    })) {
+      if (event.type === 'text') textOut += event.delta;
+    }
+
+    expect(textOut).toBe('custom saw image');
+    expect(Array.isArray(seenMessages[0]?.content)).toBe(true);
+    const parts = seenMessages[0]?.content as Array<{ type?: string }>;
+    expect(parts.some((p) => p.type === 'image_url')).toBe(true);
   });
 });
 

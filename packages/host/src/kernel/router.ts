@@ -19,7 +19,7 @@ import {
   syncModelsDevCatalog,
 } from './model-pricing.js';
 import type { HostDatabase } from '../storage/db.js';
-import { modelSupportsNativeVision } from './model-catalog.js';
+import { inferModelVisionCapability, type ModelVisionCapability } from './model-catalog.js';
 import type { MagpiePluginHost } from './magpie-plugin-host.js';
 import { OAuthTransientError, type ModelOAuthManager } from './oauth-providers.js';
 import { isTransientNetworkError } from '../util/fetch-retry.js';
@@ -109,6 +109,7 @@ export interface ResolvedCandidate {
   summaryThresholdTokens: number;
   contextMode?: 'auto' | 'manual';
   supportsVision?: boolean;
+  visionCapability?: ModelVisionCapability;
   inputModalities?: string[];
   provider: LlmProvider;
   providerConfig?: ModelProvider;
@@ -687,6 +688,7 @@ export class ModelRouter {
           contextWindowTokens: 128_000,
           summaryThresholdTokens: 96_000,
           supportsVision: false,
+          visionCapability: 'unsupported',
           provider: this.demoProvider,
         },
       ];
@@ -772,10 +774,11 @@ export class ModelRouter {
               provider: provCfg,
               syncedCatalogs,
             }).inputModalities;
-      const supportsVision =
+      const visionCapability: ModelVisionCapability =
         useDemo || provCfg.baseUrl === 'demo://local'
-          ? false
-          : modelSupportsNativeVision(profile.model, { inputModalities: refInputModalities });
+          ? 'unsupported'
+          : inferModelVisionCapability(profile.model, { inputModalities: refInputModalities });
+      const supportsVision = visionCapability === 'supported';
 
       const cand: ResolvedCandidate = {
         providerId: provCfg.id,
@@ -787,6 +790,7 @@ export class ModelRouter {
         summaryThresholdTokens: effectiveSummary,
         contextMode: !primary && routeSummaryDisabled ? 'manual' : profile.contextMode,
         supportsVision,
+        visionCapability,
         ...(refInputModalities && refInputModalities.length > 0 ? { inputModalities: refInputModalities } : {}),
         provider,
         providerConfig: provCfg,
@@ -832,6 +836,7 @@ export class ModelRouter {
         contextWindowTokens: 128_000,
         summaryThresholdTokens: 96_000,
         supportsVision: false,
+        visionCapability: 'unsupported',
         provider: this.demoProvider,
       });
     }
@@ -1028,12 +1033,13 @@ export class ModelRouter {
           const maxImagesLimit =
             cand.providerConfig?.modelMaxImagesPerRequest?.[cand.model] ??
             cand.providerConfig?.defaultMaxImagesPerRequest;
+          const stripImagesForTextOnly = cand.visionCapability === 'unsupported';
           const effectiveMessages = (() => {
             // Planned requests own the final image selection, including on failover.
             const baseMessages = selectMessagesForProvider
-              ? selectMessagesForProvider(cand.supportsVision === false ? undefined : maxImagesLimit)
+              ? selectMessagesForProvider(stripImagesForTextOnly ? undefined : maxImagesLimit)
               : req.messages;
-            if (cand.supportsVision === false) {
+            if (stripImagesForTextOnly) {
               const droppedNote = '[Image omitted: model does not support vision]';
               let changed = false;
               const stripped = baseMessages.map((m) => {
