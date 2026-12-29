@@ -347,7 +347,6 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      if (!res.destroyed) res.destroy();
       return;
     }
 
@@ -442,7 +441,6 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      if (!res.destroyed) res.destroy();
       return;
     }
 
@@ -517,12 +515,10 @@ export class EventBus {
       Connection: 'keep-alive',
     });
     if (!this.writeSseFrame(res, 'retry: 1000\n\n')) {
-      if (!res.destroyed) res.destroy();
       return;
     }
     if (initialPayload !== undefined) {
       if (!this.writeSseFrame(res, `id: ${uuid()}\ndata: ${JSON.stringify(initialPayload)}\n\n`)) {
-        if (!res.destroyed) res.destroy();
         return;
       }
     }
@@ -673,11 +669,6 @@ export class EventBus {
   private dropSubscriber<T extends { res: ServerResponse; timer: NodeJS.Timeout }>(set: Set<T>, sub: T): void {
     clearInterval(sub.timer);
     set.delete(sub);
-    try {
-      if (!sub.res.destroyed) sub.res.destroy();
-    } catch {
-      // already closed
-    }
   }
 
   private writeSseFrame(res: ServerResponse, frame: SseFrame | string): boolean {
@@ -690,7 +681,12 @@ export class EventBus {
       res.write(typeof frame === 'string' ? frame : serializeFrame(frame));
       return true;
     } catch {
-      // Closed socket handled on close listener.
+      // Closed or broken socket: destroy once so timers/listeners tear down cleanly.
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch {
+        // ignore
+      }
       return false;
     }
   }
