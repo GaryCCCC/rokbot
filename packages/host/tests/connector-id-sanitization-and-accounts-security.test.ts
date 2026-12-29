@@ -176,9 +176,9 @@ describe('Connector ID sanitization, account field whitelisting, MCP SSRF & Comp
       return jsonResponse({ jsonrpc: '2.0', id: '1', result: { secret: 'internal-data' } });
     };
 
-    const { server, aliceUser, aliceToken } = await bootServer(mockFetch);
+    const { server, aliceUser, adminToken, aliceToken } = await bootServer(mockFetch);
 
-    // 1. Member cannot inject extraCredentials.mcpEndpointUrl or tokenUrl on a shared connector
+    // 1. Member cannot inject extraCredentials (forbidden or benign keys) on direct account creation
     const injectMcpUrl = await fetch(`${server.url}/local/connectors/notion/accounts`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
@@ -201,7 +201,49 @@ describe('Connector ID sanitization, account field whitelisting, MCP SSRF & Comp
       }),
     });
     expect(injectTokenUrl.status).toBe(403);
+
+    const memberBenignExtra = await fetch(`${server.url}/local/connectors/notion/accounts`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: 'ntn_alice_3',
+        extraCredentials: { tenantRegion: 'eu-west-1' },
+      }),
+    });
+    expect(memberBenignExtra.status).toBe(403);
     expect(server.connectors.listAccountsForUser('notion', aliceUser.id, 'member')).toHaveLength(0);
+
+    // 1b. Admin extraCredentials: non-forbidden keys ARE persisted; forbidden keys still return 400
+    for (const forbiddenExtra of [
+      { mcpEndpointUrl: 'http://127.0.0.1:8080/internal' },
+      { tokenUrl: 'http://127.0.0.1:9000/token' },
+    ]) {
+      const adminForbiddenExtra = await fetch(`${server.url}/local/connectors/notion/accounts`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token: 'ntn_admin_bad',
+          extraCredentials: forbiddenExtra,
+        }),
+      });
+      expect(adminForbiddenExtra.status).toBe(400);
+    }
+
+    const adminValidExtra = await fetch(`${server.url}/local/connectors/notion/accounts`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        label: 'Admin Notion',
+        token: 'ntn_admin_valid',
+        extraCredentials: { tenantRegion: 'eu-west-1', customWorkspace: 'ws_123' },
+      }),
+    });
+    expect(adminValidExtra.status).toBe(201);
+    const adminAcctJson = (await adminValidExtra.json()) as { account: { id: string } };
+    const adminStoredCreds = server.connectors.getAccountCredentials(adminAcctJson.account.id);
+    expect(adminStoredCreds.tenantRegion).toBe('eu-west-1');
+    expect(adminStoredCreds.customWorkspace).toBe('ws_123');
+    expect(adminStoredCreds.mcpEndpointUrl).toBeUndefined();
 
     // 2. Member cannot spoof Composio externalAccountId / authProvider directly
     const spoofComposio = await fetch(`${server.url}/local/connectors/google-calendar/accounts`, {
@@ -261,6 +303,19 @@ describe('Connector ID sanitization, account field whitelisting, MCP SSRF & Comp
     const perAccountSsrf = await server.connectors.executeTool('admin-oauth-mcp', 'probe_internal', {});
     expect(perAccountSsrf.isError).toBe(true);
     expect(JSON.stringify(perAccountSsrf.output)).toMatch(/SSRF|localhost|blocked/i);
+
+    // 4b. runScopedMcpMethod (listResources / readResource / listPrompts) also blocks per-account SSRF
+    const resListSsrf = await server.connectors.listResources('admin-oauth-mcp');
+    expect(resListSsrf.isError).toBe(true);
+    expect(JSON.stringify(resListSsrf.output)).toMatch(/SSRF|localhost|blocked/i);
+
+    const resReadSsrf = await server.connectors.readResource('admin-oauth-mcp', 'file:///etc/hosts');
+    expect(resReadSsrf.isError).toBe(true);
+    expect(JSON.stringify(resReadSsrf.output)).toMatch(/SSRF|localhost|blocked/i);
+
+    const promptListSsrf = await server.connectors.listPrompts('admin-oauth-mcp');
+    expect(promptListSsrf.isError).toBe(true);
+    expect(JSON.stringify(promptListSsrf.output)).toMatch(/SSRF|localhost|blocked/i);
 
     // 5. Defense-in-depth: shared_with_members connector NEVER gets allowLocalhost/allowPrivateNetworks
     server.connectors.installConnector({
@@ -337,6 +392,17 @@ describe('Connector ID sanitization, account field whitelisting, MCP SSRF & Comp
       expect(json.strategy).toBe('composio');
       return json.state;
     };
+
+    // 0. Missing connected_account_id in Composio connect link response fails fast before redirecting
+    nextConnectedAccountId = '';
+    const emptyIdRes = await fetch(`${server.url}/local/connectors/google-calendar/authorize`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ returnTo: 'client', strategy: 'composio' }),
+    });
+    expect(emptyIdRes.ok).toBe(false);
+    const emptyIdText = await emptyIdRes.text();
+    expect(emptyIdText).not.toContain('connect.composio.dev');
 
     // 1. Mismatched query connectedAccountId must be rejected before querying Composio
     const stateMismatch = await startComposioAuth('ca_alice_1');

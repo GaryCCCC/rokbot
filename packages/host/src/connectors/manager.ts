@@ -105,8 +105,6 @@ export function isHostOnlyConnectorMeta(meta: {
   return false;
 }
 
-export const isHostOnlyConnector = isHostOnlyConnectorMeta;
-
 // Custom headers can contain API keys. Accept legacy config.headers, but only
 // persist them alongside the encrypted token, never in listed/exported config.
 function prepareHttpMcpAuth(
@@ -665,7 +663,7 @@ export class ConnectorsManager {
     const shared = Boolean(r.shared_with_members);
     if (role !== 'admin') {
       if (
-        isHostOnlyConnector({
+        isHostOnlyConnectorMeta({
           id: r.id ? String(r.id) : null,
           catalogId: r.catalog_id ? String(r.catalog_id) : null,
           kind: r.kind ? String(r.kind) : null,
@@ -755,7 +753,8 @@ export class ConnectorsManager {
     const ownerUserId = input.ownerUserId ?? null;
     const catalogId = catItem?.id ?? input.catalogId ?? null;
     const kind = input.kind?.trim() || catItem?.kind || (input.url ? 'mcp-http' : 'custom');
-    if (ownerUserId !== null && isHostOnlyConnector({ id, catalogId, kind })) {
+    const requestedCategory = input.category?.trim() || catItem?.category || null;
+    if (ownerUserId !== null && isHostOnlyConnectorMeta({ id, catalogId, kind, category: requestedCategory })) {
       throw new HttpError(403, 'admin permission required to install local/host MCP connectors');
     }
     const existingMeta = this.getConnectorOwnershipMeta(id);
@@ -1805,8 +1804,10 @@ export class ConnectorsManager {
 
     const presetId = conn.catalogId ?? conn.id;
     const catEntry = this.findCatalogEntry(presetId);
+    const accountMcpEndpointUrl =
+      typeof creds.mcpEndpointUrl === 'string' ? creds.mcpEndpointUrl.trim() : '';
     const effectiveMcpUrl =
-      (typeof creds.mcpEndpointUrl === 'string' && creds.mcpEndpointUrl) ||
+      accountMcpEndpointUrl ||
       conn.url ||
       catEntry?.mcpEndpointUrl ||
       '';
@@ -1824,6 +1825,7 @@ export class ConnectorsManager {
           suppressConnectorAuth,
           disableUnscopedAccountFallback: Boolean(caller?.userId),
           signal,
+          isPerAccountEndpoint: Boolean(accountMcpEndpointUrl),
         }),
       };
     } catch (err) {
