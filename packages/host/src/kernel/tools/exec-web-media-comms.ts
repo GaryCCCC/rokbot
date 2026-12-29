@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getPluginEngine } from '../../plugins/engine.js';
+import { getPluginEngine, redactPluginConfig } from '../../plugins/engine.js';
 import { generateMediaImageWithResult, generateMediaVideoWithResult, isTtsConfigured, readSpeechConfig, runWebFetch, runWebSearch, transcribeAudioDirect } from '../../server/external-services.js';
 import { stripMarkdownForSpeech } from '../../server/voice-synthesis.js';
 import { mimeForFilename, readImageDimensions } from '../../server/attachments.js';
@@ -484,15 +484,30 @@ export async function execWebMediaCommsTool(
   }
 
   if (toolName === 'ListPlugins') {
+    const isAdmin = runner.db.getUserById(userId)?.role === 'admin';
     const engine = getPluginEngine(runner.db);
-    const installed = engine.listInstalled();
+    const rawInstalled = engine.listInstalled();
+    const installed = isAdmin
+      ? rawInstalled
+      : rawInstalled.map((p) => ({ ...p, config: redactPluginConfig(p.config) }));
     const includeMarketplace = args.includeMarketplace === true;
     const query = typeof args.query === 'string' ? args.query.trim() : '';
+    const marketplace = includeMarketplace
+      ? (() => {
+          const mkt = engine.listMarketplace(query);
+          return isAdmin
+            ? mkt
+            : {
+                ...mkt,
+                items: mkt.items.map((item) => ({ ...item, config: redactPluginConfig(item.config) })),
+              };
+        })()
+      : undefined;
     return {
       output: {
         ok: true,
         installed,
-        ...(includeMarketplace ? { marketplace: engine.listMarketplace(query) } : {}),
+        ...(marketplace ? { marketplace } : {}),
       },
     };
   }
