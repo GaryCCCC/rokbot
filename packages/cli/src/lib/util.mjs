@@ -89,7 +89,10 @@ export function commandExists(cmd) {
 }
 
 export function capture(cmd, args = [], opts = {}) {
-  const res = spawnSync(cmd, args, {
+  const isWinBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(cmd));
+  const execCmd = isWinBatch ? (process.env.ComSpec || 'cmd.exe') : cmd;
+  const execArgs = isWinBatch ? ['/d', '/s', '/c', String(cmd), ...args] : args;
+  const res = spawnSync(execCmd, execArgs, {
     encoding: 'utf8',
     timeout: opts.timeout ?? 60_000,
     input: opts.input,
